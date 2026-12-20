@@ -180,10 +180,43 @@ export interface VictoryRecord {
   nukesUsed: number;
 }
 
+export type AccessoryId =
+  | 'kabuto'
+  | 'sunglasses'
+  | 'tophat_monocle'
+  | 'beret'
+  | 'pickelhaube'
+  | 'ushanka'
+  | 'bamboo_hat'
+  | 'turban'
+  | 'chef_hat'
+  | 'fez'
+  | 'gat'
+  | 'carnival'
+  | 'safari_hat'
+  | 'hussar_wings'
+  | 'alpine_hat'
+  | 'sajkaca'
+  | 'viking_helmet'
+  | 'montera'
+  | 'tricorn'
+  | 'tulip'
+  | 'laurel';
+
+export interface AccessoryDef {
+  id: AccessoryId;
+  name: string;
+  desc: string;
+  nationId: string; // Representative nation ID that unlocks it ('' for any other nation -> laurel)
+}
+
 export interface GameMetaData {
   unlockedAchievements: Record<string, number>; // id -> unlocked timestamp
   records: VictoryRecord[];
   clearedScenarios: ScenarioId[];
+  unlockedAccessories: Record<string, number>; // AccessoryId -> unlocked timestamp
+  equippedAccessories: Record<string, AccessoryId | 'none'>; // nationId -> equipped accessory
+  clearedNations: string[]; // nationIds cleared at least once
 }
 
 export interface MapParticle {
@@ -288,4 +321,5 @@ export interface HudSnapshot {
   lastSavedAt: number | null;
   meta: GameMetaData;
   latestAchievement: AchievementDef | null;
+  latestAccessory: AccessoryDef | null;
 }

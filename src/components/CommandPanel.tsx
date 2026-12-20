@@ -12,7 +12,7 @@ import {
   Wheat,
 } from 'lucide-react';
 import { COSTS, type WorldWarEngine } from '../game/engine';
-import { POWER_TIER_LABEL, SCENARIOS, getNationTrait } from '../game/gameContent';
+import { POWER_TIER_LABEL, SCENARIOS, getDisplayedAccessory, getNationTrait } from '../game/gameContent';
 import type { CommandTab, DiplomaticStatus, HudSnapshot } from '../game/types';
 import { NATION_MAP, PERSONALITY_LABEL, PROVINCE_MAP } from '../game/worldData';
 import { CountryBallIcon } from './CountryBallIcon';
@@ -57,7 +57,8 @@ export function CommandPanel({ hud, activeTab, onChangeTab, engineRef }: Command
           <div className="flex items-center gap-3">
             <CountryBallIcon
               flagId={ownerDef.id}
-              size={42}
+              size={46}
+              accessory={getDisplayedAccessory(hud.meta, ownerDef.id)}
               mood={
                 isOwned
                   ? prov.morale < 45
@@ -575,7 +576,11 @@ export function CommandPanel({ hud, activeTab, onChangeTab, engineRef }: Command
                             : 'hover:bg-slate-800/55 border border-transparent'
                         }`}
                       >
-                        <CountryBallIcon flagId={n.id} size={24} />
+                        <CountryBallIcon
+                          flagId={n.id}
+                          size={26}
+                          accessory={getDisplayedAccessory(hud.meta, n.id)}
+                        />
                         <div className="flex-1 min-w-0">
                           <div className="flex items-center gap-1.5">
                             <span className="text-xs font-medium text-slate-100 truncate">{n.name}</span>

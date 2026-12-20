@@ -1,5 +1,8 @@
 import { COUNTRY_META } from './countryMeta';
-import type { BallMood } from './types';
+import type { AccessoryId, BallMood } from './types';
+
+const BACK_ACCESSORIES = new Set<AccessoryId>(['hussar_wings']);
+const EYE_ACCESSORIES = new Set<AccessoryId>(['sunglasses']);
 
 export function drawCountryBall(
   ctx: CanvasRenderingContext2D,
@@ -13,6 +16,7 @@ export function drawCountryBall(
     isCapital?: boolean;
     shadow?: boolean;
     tiny?: boolean;
+    accessory?: AccessoryId | null;
   }
 ): void {
   const mood = options?.mood ?? 'calm';
@@ -21,6 +25,7 @@ export function drawCountryBall(
   const sy = options?.squashY ?? 1;
   const showShadow = options?.shadow ?? true;
   const tiny = options?.tiny ?? false;
+  const accessory = options?.accessory ?? null;
 
   ctx.save();
   ctx.scale(sx, sy);
@@ -30,6 +35,11 @@ export function drawCountryBall(
     ctx.ellipse(0, radius * 0.92, radius * 0.82, radius * 0.28, 0, 0, Math.PI * 2);
     ctx.fillStyle = 'rgba(15, 23, 42, 0.34)';
     ctx.fill();
+  }
+
+  // Back-layered accessories (e.g. Polish Hussar wings)
+  if (accessory && BACK_ACCESSORIES.has(accessory) && !tiny) {
+    drawAccessoryBack(ctx, accessory, radius);
   }
 
   ctx.save();
@@ -86,9 +96,24 @@ export function drawCountryBall(
     }
   }
 
+  if (accessory && !BACK_ACCESSORIES.has(accessory) && !tiny) {
+    drawAccessoryFront(ctx, accessory, radius, facing);
+  }
+
+  const hasHeadwear = Boolean(
+    accessory && !BACK_ACCESSORIES.has(accessory) && !EYE_ACCESSORIES.has(accessory) && !tiny
+  );
+
   if (options?.isCapital && !tiny && radius >= 12) {
     ctx.save();
-    ctx.translate(0, -radius * 0.96);
+    if (hasHeadwear) {
+      // Jaunty miniature side-crown so headwear and capital status are both visible
+      ctx.translate(-radius * 0.56, -radius * 0.78);
+      ctx.rotate(-0.42);
+      ctx.scale(0.68, 0.68);
+    } else {
+      ctx.translate(0, -radius * 0.96);
+    }
     ctx.fillStyle = '#F59E0B';
     ctx.strokeStyle = '#78350F';
     ctx.lineWidth = Math.max(0.9, radius * 0.06);
@@ -104,6 +129,475 @@ export function drawCountryBall(
     ctx.fill();
     ctx.stroke();
     ctx.restore();
+  }
+
+  ctx.restore();
+}
+
+function drawAccessoryBack(
+  ctx: CanvasRenderingContext2D,
+  accessory: AccessoryId,
+  r: number
+): void {
+  if (accessory !== 'hussar_wings') return;
+  ctx.save();
+  ctx.lineJoin = 'round';
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = Math.max(1.0, r * 0.07);
+  for (const side of [-1, 1]) {
+    ctx.save();
+    ctx.scale(side, 1);
+    // Curved wooden strut
+    ctx.beginPath();
+    ctx.moveTo(r * 0.55, r * 0.45);
+    ctx.quadraticCurveTo(r * 1.15, -r * 0.25, r * 0.92, -r * 1.32);
+    ctx.lineWidth = Math.max(1.6, r * 0.14);
+    ctx.strokeStyle = '#78350F';
+    ctx.stroke();
+    // White feathers fanning backwards
+    ctx.fillStyle = '#F8FAFC';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = Math.max(0.9, r * 0.055);
+    for (let i = 0; i < 4; i++) {
+      const fy = -r * (1.12 - i * 0.32);
+      const len = r * (0.58 - i * 0.06);
+      ctx.beginPath();
+      ctx.moveTo(r * 0.95 - i * r * 0.05, fy);
+      ctx.quadraticCurveTo(r * 1.35 + len * 0.4, fy - r * 0.14, r * 1.05 + len * 0.55, fy + r * 0.14);
+      ctx.quadraticCurveTo(r * 1.0, fy + r * 0.18, r * 0.88 - i * r * 0.05, fy + r * 0.14);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
+function drawAccessoryFront(
+  ctx: CanvasRenderingContext2D,
+  accessory: AccessoryId,
+  r: number,
+  facing: number
+): void {
+  const lw = Math.max(1.0, r * 0.075);
+  ctx.save();
+  ctx.lineWidth = lw;
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+  ctx.strokeStyle = '#0f172a';
+
+  switch (accessory) {
+    case 'kabuto': {
+      // Samurai Kabuto helmet with golden crescent kuwagata
+      ctx.fillStyle = '#1E293B';
+      ctx.beginPath();
+      ctx.arc(0, -r * 0.48, r * 0.72, Math.PI * 1.02, Math.PI * 1.98);
+      ctx.lineTo(r * 0.96, -r * 0.34);
+      ctx.quadraticCurveTo(0, -r * 0.62, -r * 0.96, -r * 0.34);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      // Gold kuwagata antlers
+      ctx.fillStyle = '#FACC15';
+      ctx.strokeStyle = '#78350F';
+      ctx.lineWidth = Math.max(0.8, lw * 0.85);
+      for (const side of [-1, 1]) {
+        ctx.beginPath();
+        ctx.moveTo(0, -r * 0.72);
+        ctx.quadraticCurveTo(side * r * 0.25, -r * 0.92, side * r * 0.62, -r * 1.48);
+        ctx.quadraticCurveTo(side * r * 0.56, -r * 0.96, side * r * 0.12, -r * 0.62);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      }
+      // Center crest
+      ctx.fillStyle = '#DC2626';
+      ctx.beginPath();
+      ctx.arc(0, -r * 0.72, r * 0.14, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      break;
+    }
+
+    case 'sunglasses': {
+      const ox = facing * r * 0.16;
+      const sy = -r * 0.08;
+      ctx.fillStyle = '#0F172A';
+      ctx.strokeStyle = '#020617';
+      ctx.lineWidth = Math.max(1.0, r * 0.07);
+      // Bridge
+      ctx.beginPath();
+      ctx.moveTo(ox - r * 0.12, sy - r * 0.04);
+      ctx.lineTo(ox + r * 0.12, sy - r * 0.04);
+      ctx.stroke();
+      for (const side of [-1, 1]) {
+        const cx = ox + side * r * 0.33;
+        ctx.beginPath();
+        ctx.moveTo(cx - r * 0.27, sy - r * 0.16);
+        ctx.lineTo(cx + r * 0.27, sy - r * 0.16);
+        ctx.quadraticCurveTo(cx + r * 0.28, sy + r * 0.22, cx, sy + r * 0.22);
+        ctx.quadraticCurveTo(cx - r * 0.28, sy + r * 0.22, cx - r * 0.27, sy - r * 0.16);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        // Gloss glint
+        ctx.strokeStyle = 'rgba(255,255,255,0.45)';
+        ctx.lineWidth = Math.max(0.8, r * 0.05);
+        ctx.beginPath();
+        ctx.moveTo(cx - r * 0.14, sy - r * 0.08);
+        ctx.lineTo(cx - r * 0.02, sy + r * 0.08);
+        ctx.stroke();
+        ctx.strokeStyle = '#020617';
+        ctx.lineWidth = Math.max(1.0, r * 0.07);
+      }
+      break;
+    }
+
+    case 'tophat_monocle': {
+      // Classic UK top hat
+      ctx.fillStyle = '#18181B';
+      ctx.beginPath();
+      ctx.ellipse(0, -r * 0.72, r * 0.88, r * 0.16, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillRect(-r * 0.46, -r * 1.56, r * 0.92, r * 0.84);
+      ctx.strokeRect(-r * 0.46, -r * 1.56, r * 0.92, r * 0.84);
+      ctx.fillStyle = '#DC2626';
+      ctx.fillRect(-r * 0.46, -r * 0.96, r * 0.92, r * 0.18);
+      // Golden monocle on right eye
+      const mx = facing * r * 0.16 + r * 0.31;
+      const my = -r * 0.04;
+      ctx.strokeStyle = '#F59E0B';
+      ctx.lineWidth = Math.max(1.1, r * 0.07);
+      ctx.beginPath();
+      ctx.arc(mx, my, r * 0.27, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(mx + r * 0.24, my + r * 0.12);
+      ctx.quadraticCurveTo(mx + r * 0.44, my + r * 0.48, mx + r * 0.22, my + r * 0.72);
+      ctx.stroke();
+      break;
+    }
+
+    case 'beret': {
+      ctx.save();
+      ctx.translate(-r * 0.12, -r * 0.72);
+      ctx.rotate(-0.2);
+      ctx.fillStyle = '#1E293B';
+      ctx.beginPath();
+      ctx.ellipse(0, 0, r * 0.78, r * 0.28, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(0, -r * 0.26);
+      ctx.lineTo(r * 0.04, -r * 0.46);
+      ctx.stroke();
+      ctx.restore();
+      break;
+    }
+
+    case 'pickelhaube': {
+      ctx.fillStyle = '#18181B';
+      ctx.beginPath();
+      ctx.arc(0, -r * 0.56, r * 0.62, Math.PI, 0);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      // Gold visor & spike
+      ctx.fillStyle = '#F59E0B';
+      ctx.beginPath();
+      ctx.moveTo(-r * 0.14, -r * 1.1);
+      ctx.lineTo(0, -r * 1.72);
+      ctx.lineTo(r * 0.14, -r * 1.1);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillRect(-r * 0.66, -r * 0.62, r * 1.32, r * 0.14);
+      ctx.strokeRect(-r * 0.66, -r * 0.62, r * 1.32, r * 0.14);
+      ctx.beginPath();
+      ctx.arc(0, -r * 0.78, r * 0.14, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      break;
+    }
+
+    case 'ushanka': {
+      ctx.fillStyle = '#78716C';
+      ctx.beginPath();
+      ctx.roundRect(-r * 0.78, -r * 1.24, r * 1.56, r * 0.66, r * 0.24);
+      ctx.fill();
+      ctx.stroke();
+      // Ear flaps
+      for (const side of [-1, 1]) {
+        ctx.beginPath();
+        ctx.roundRect(side * r * 0.66 - r * 0.18, -r * 0.78, r * 0.36, r * 0.68, r * 0.12);
+        ctx.fill();
+        ctx.stroke();
+      }
+      // Red star emblem
+      ctx.fillStyle = '#DC2626';
+      ctx.beginPath();
+      ctx.arc(0, -r * 0.9, r * 0.16, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      break;
+    }
+
+    case 'bamboo_hat': {
+      ctx.fillStyle = '#EAB308';
+      ctx.beginPath();
+      ctx.moveTo(0, -r * 1.38);
+      ctx.lineTo(r * 1.18, -r * 0.56);
+      ctx.quadraticCurveTo(0, -r * 0.42, -r * 1.18, -r * 0.56);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.strokeStyle = '#92400E';
+      ctx.lineWidth = Math.max(0.7, lw * 0.65);
+      ctx.beginPath();
+      ctx.moveTo(0, -r * 1.36);
+      ctx.lineTo(-r * 0.45, -r * 0.53);
+      ctx.moveTo(0, -r * 1.36);
+      ctx.lineTo(r * 0.45, -r * 0.53);
+      ctx.stroke();
+      break;
+    }
+
+    case 'turban': {
+      ctx.fillStyle = '#F97316';
+      ctx.beginPath();
+      ctx.ellipse(0, -r * 0.72, r * 0.84, r * 0.46, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.strokeStyle = '#C2410C';
+      ctx.lineWidth = Math.max(0.8, lw * 0.7);
+      ctx.beginPath();
+      ctx.moveTo(-r * 0.72, -r * 0.62);
+      ctx.quadraticCurveTo(0, -r * 1.05, r * 0.72, -r * 0.62);
+      ctx.stroke();
+      // Jewel
+      ctx.fillStyle = '#38BDF8';
+      ctx.strokeStyle = '#FACC15';
+      ctx.lineWidth = Math.max(0.8, lw * 0.75);
+      ctx.beginPath();
+      ctx.arc(0, -r * 0.78, r * 0.16, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      break;
+    }
+
+    case 'chef_hat': {
+      ctx.fillStyle = '#FFFFFF';
+      ctx.beginPath();
+      ctx.arc(-r * 0.36, -r * 1.24, r * 0.34, 0, Math.PI * 2);
+      ctx.arc(r * 0.36, -r * 1.24, r * 0.34, 0, Math.PI * 2);
+      ctx.arc(0, -r * 1.38, r * 0.4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillRect(-r * 0.52, -r * 1.12, r * 1.04, r * 0.46);
+      ctx.strokeRect(-r * 0.52, -r * 1.12, r * 1.04, r * 0.46);
+      break;
+    }
+
+    case 'fez': {
+      ctx.fillStyle = '#B91C1C';
+      ctx.beginPath();
+      ctx.moveTo(-r * 0.48, -r * 0.66);
+      ctx.lineTo(-r * 0.34, -r * 1.36);
+      ctx.lineTo(r * 0.34, -r * 1.36);
+      ctx.lineTo(r * 0.48, -r * 0.66);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.strokeStyle = '#18181B';
+      ctx.lineWidth = Math.max(1.2, r * 0.09);
+      ctx.beginPath();
+      ctx.moveTo(0, -r * 1.36);
+      ctx.quadraticCurveTo(r * 0.54, -r * 1.28, r * 0.58, -r * 0.78);
+      ctx.stroke();
+      break;
+    }
+
+    case 'gat': {
+      // Korean traditional wide-brimmed gat hat
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
+      ctx.beginPath();
+      ctx.ellipse(0, -r * 0.64, r * 1.08, r * 0.19, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillRect(-r * 0.34, -r * 1.32, r * 0.68, r * 0.68);
+      ctx.strokeRect(-r * 0.34, -r * 1.32, r * 0.68, r * 0.68);
+      break;
+    }
+
+    case 'carnival': {
+      const colors = ['#FACC15', '#16A34A', '#38BDF8', '#EC4899', '#FACC15'];
+      for (let i = 0; i < 5; i++) {
+        const ang = -0.78 + i * 0.39;
+        ctx.save();
+        ctx.translate(0, -r * 0.74);
+        ctx.rotate(ang);
+        ctx.fillStyle = colors[i];
+        ctx.beginPath();
+        ctx.ellipse(0, -r * 0.46, r * 0.17, r * 0.48, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
+      ctx.fillStyle = '#F59E0B';
+      ctx.beginPath();
+      ctx.roundRect(-r * 0.6, -r * 0.84, r * 1.2, r * 0.22, r * 0.1);
+      ctx.fill();
+      ctx.stroke();
+      break;
+    }
+
+    case 'safari_hat': {
+      ctx.fillStyle = '#A16207';
+      ctx.beginPath();
+      ctx.ellipse(0, -r * 0.66, r * 1.02, r * 0.2, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.roundRect(-r * 0.48, -r * 1.22, r * 0.96, r * 0.58, r * 0.22);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#713F12';
+      ctx.fillRect(-r * 0.48, -r * 0.8, r * 0.96, r * 0.14);
+      break;
+    }
+
+    case 'alpine_hat': {
+      ctx.fillStyle = '#365314';
+      ctx.beginPath();
+      ctx.ellipse(0, -r * 0.66, r * 0.9, r * 0.18, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(-r * 0.52, -r * 0.68);
+      ctx.lineTo(-r * 0.36, -r * 1.24);
+      ctx.lineTo(r * 0.36, -r * 1.24);
+      ctx.lineTo(r * 0.52, -r * 0.68);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      // White feather
+      ctx.fillStyle = '#F8FAFC';
+      ctx.beginPath();
+      ctx.ellipse(r * 0.52, -r * 1.18, r * 0.12, r * 0.42, 0.48, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      break;
+    }
+
+    case 'sajkaca': {
+      ctx.fillStyle = '#4D7C0F';
+      ctx.beginPath();
+      ctx.moveTo(-r * 0.62, -r * 0.58);
+      ctx.lineTo(-r * 0.42, -r * 1.18);
+      ctx.lineTo(0, -r * 0.96);
+      ctx.lineTo(r * 0.42, -r * 1.18);
+      ctx.lineTo(r * 0.62, -r * 0.58);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      break;
+    }
+
+    case 'viking_helmet': {
+      ctx.fillStyle = '#94A3B8';
+      ctx.beginPath();
+      ctx.arc(0, -r * 0.56, r * 0.64, Math.PI, 0);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#FEF3C7';
+      for (const side of [-1, 1]) {
+        ctx.beginPath();
+        ctx.moveTo(side * r * 0.54, -r * 0.72);
+        ctx.quadraticCurveTo(side * r * 1.12, -r * 0.88, side * r * 1.0, -r * 1.48);
+        ctx.quadraticCurveTo(side * r * 0.76, -r * 1.05, side * r * 0.48, -r * 0.94);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      }
+      break;
+    }
+
+    case 'montera': {
+      ctx.fillStyle = '#18181B';
+      ctx.beginPath();
+      ctx.roundRect(-r * 0.72, -r * 1.12, r * 1.44, r * 0.46, r * 0.22);
+      ctx.fill();
+      ctx.stroke();
+      for (const side of [-1, 1]) {
+        ctx.beginPath();
+        ctx.arc(side * r * 0.72, -r * 0.8, r * 0.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+      break;
+    }
+
+    case 'tricorn': {
+      ctx.fillStyle = '#1E293B';
+      ctx.beginPath();
+      ctx.moveTo(-r * 0.98, -r * 0.58);
+      ctx.quadraticCurveTo(0, -r * 1.56, r * 0.98, -r * 0.58);
+      ctx.quadraticCurveTo(0, -r * 0.44, -r * 0.98, -r * 0.58);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.strokeStyle = '#F59E0B';
+      ctx.lineWidth = Math.max(0.8, lw * 0.65);
+      ctx.stroke();
+      break;
+    }
+
+    case 'tulip': {
+      // Green stem
+      ctx.strokeStyle = '#16A34A';
+      ctx.lineWidth = Math.max(1.3, r * 0.11);
+      ctx.beginPath();
+      ctx.moveTo(0, -r * 0.82);
+      ctx.quadraticCurveTo(r * 0.08, -r * 1.05, r * 0.04, -r * 1.24);
+      ctx.stroke();
+      // Orange tulip petals
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = Math.max(0.9, lw * 0.75);
+      ctx.fillStyle = '#F97316';
+      ctx.beginPath();
+      ctx.moveTo(-r * 0.26, -r * 1.22);
+      ctx.lineTo(-r * 0.2, -r * 1.62);
+      ctx.lineTo(0, -r * 1.44);
+      ctx.lineTo(r * 0.2, -r * 1.62);
+      ctx.lineTo(r * 0.26, -r * 1.22);
+      ctx.quadraticCurveTo(0, -r * 1.02, -r * 0.26, -r * 1.22);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      break;
+    }
+
+    case 'laurel': {
+      ctx.fillStyle = '#FACC15';
+      ctx.strokeStyle = '#78350F';
+      ctx.lineWidth = Math.max(0.8, lw * 0.65);
+      for (const side of [-1, 1]) {
+        for (let i = 0; i < 3; i++) {
+          ctx.save();
+          ctx.translate(side * (r * 0.2 + i * r * 0.22), -r * (0.94 - i * 0.09));
+          ctx.rotate(side * (0.35 + i * 0.35));
+          ctx.beginPath();
+          ctx.ellipse(0, 0, r * 0.22, r * 0.11, 0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+      break;
+    }
   }
 
   ctx.restore();

@@ -5,6 +5,7 @@ import {
   WORLD_EVENTS,
   BUBBLE_LINES,
   addVictoryRecord,
+  getDisplayedAccessory,
   getNationTrait,
   instantiateWorldEvent,
   loadGameMeta,
@@ -13,6 +14,8 @@ import {
 } from './gameContent';
 import { SoundEngine } from './sound';
 import type {
+  AccessoryDef,
+  AccessoryId,
   AchievementDef,
   ActiveWorldEvent,
   AlliedPing,
@@ -278,6 +281,7 @@ export class WorldWarEngine {
   private timelapseTimer = 0;
   private meta: GameMetaData = loadGameMeta();
   private latestAchievement: AchievementDef | null = null;
+  private latestAccessory: AccessoryDef | null = null;
   private achievementToastTimer = 0;
 
   private nations: Record<string, NationState> = {};
@@ -822,6 +826,7 @@ export class WorldWarEngine {
     const emptySlot = this.saveSlots.findIndex((s) => s === null);
     this.activeSaveSlot = emptySlot !== -1 ? emptySlot : null;
     this.autoSaveTimer = 0;
+    this.latestAccessory = null;
     this.initWorld(targetId, diff ?? this.difficulty, this.scenario);
     this.state = 'PLAYING';
     const targetProv = PROVINCE_MAP[this.playerNationId];
@@ -1931,7 +1936,9 @@ export class WorldWarEngine {
     if (this.nukeFlash > 0) this.nukeFlash = Math.max(0, this.nukeFlash - dt * 1.15);
     if (this.achievementToastTimer > 0) {
       this.achievementToastTimer = Math.max(0, this.achievementToastTimer - dt);
-      if (this.achievementToastTimer === 0) this.latestAchievement = null;
+      if (this.achievementToastTimer === 0) {
+        this.latestAchievement = null;
+      }
     }
     for (const p of Object.values(this.provinces)) {
       if (p.hitFlash > 0) p.hitFlash = Math.max(0, p.hitFlash - dt * 3);
@@ -2482,7 +2489,7 @@ export class WorldWarEngine {
     saveBestWin(this.elapsedSeconds);
     this.stats.bestWinSeconds = loadBestWin();
 
-    addVictoryRecord(this.meta, {
+    const unlockedAcc = addVictoryRecord(this.meta, {
       id: `${Date.now()}`,
       date: Date.now(),
       nationId: this.playerNationId,
@@ -2493,6 +2500,9 @@ export class WorldWarEngine {
       reason,
       nukesUsed: this.stats.nukesUsed,
     });
+    if (unlockedAcc) {
+      this.latestAccessory = unlockedAcc;
+    }
     saveGameMeta(this.meta);
 
     this.unlockAchievement('first_win');
@@ -2503,6 +2513,19 @@ export class WorldWarEngine {
     if (this.meta.clearedScenarios.length >= 2) this.unlockAchievement('era_explorer');
     if (getNationTrait(this.playerNationId).tier === 'minor') this.unlockAchievement('underdog');
     if (this.difficulty === 'hard') this.unlockAchievement('hard_win');
+  }
+
+  public setEquippedAccessory(nationId: string, accessory: AccessoryId | 'none' | null): void {
+    if (accessory === null) {
+      delete this.meta.equippedAccessories[nationId];
+    } else if (accessory === 'none' || this.meta.unlockedAccessories[accessory]) {
+      this.meta.equippedAccessories[nationId] = accessory;
+    } else {
+      return;
+    }
+    saveGameMeta(this.meta);
+    this.sound.playClick();
+    this.emitHud(true);
   }
 
   private checkVictory(): void {
@@ -3007,6 +3030,7 @@ export class WorldWarEngine {
         mood,
         isCapital: pState.isCapital,
         shadow: true,
+        accessory: getDisplayedAccessory(this.meta, pState.ownerId),
       });
 
       // Tiny fort shield badge if fortified
@@ -3471,8 +3495,12 @@ export class WorldWarEngine {
         unlockedAchievements: { ...this.meta.unlockedAchievements },
         records: [...this.meta.records],
         clearedScenarios: [...this.meta.clearedScenarios],
+        unlockedAccessories: { ...this.meta.unlockedAccessories },
+        equippedAccessories: { ...this.meta.equippedAccessories },
+        clearedNations: [...this.meta.clearedNations],
       },
       latestAchievement: this.latestAchievement,
+      latestAccessory: this.latestAccessory,
     });
   }
 }

@@ -29,9 +29,11 @@ import { SaveSlotsModal } from './components/SaveSlotsModal';
 import { TimelapseModal } from './components/TimelapseModal';
 import { WorldWarEngine } from './game/engine';
 import {
+  ACCESSORIES,
   POWER_TIER_LABEL,
   SCENARIOS,
   SCENARIO_ORDER,
+  getDisplayedAccessory,
   getNationTrait,
 } from './game/gameContent';
 import type { CommandTab, Difficulty, HudSnapshot } from './game/types';
@@ -179,7 +181,11 @@ export default function App() {
           onClick={() => engineRef.current?.returnToTitle()}
           className="flex items-center gap-2.5 text-left whitespace-nowrap shrink-0 hover:opacity-90 transition-opacity"
         >
-          <CountryBallIcon flagId={playerDef.id} size={28} />
+          <CountryBallIcon
+            flagId={playerDef.id}
+            size={30}
+            accessory={getDisplayedAccessory(hud?.meta, playerDef.id)}
+          />
           <span
             className="text-base sm:text-lg font-semibold tracking-wider text-slate-50"
             style={{ fontFamily: 'var(--font-display)' }}
@@ -570,7 +576,12 @@ export default function App() {
                               : 'bg-slate-900/60 border-white/10 hover:border-white/25'
                           }`}
                         >
-                          <CountryBallIcon flagId={n.id} size={26} mood={active ? 'happy' : 'calm'} />
+                          <CountryBallIcon
+                            flagId={n.id}
+                            size={28}
+                            mood={active ? 'happy' : 'calm'}
+                            accessory={getDisplayedAccessory(hud.meta, n.id)}
+                          />
                           <span className="text-[10px] font-medium text-slate-100 truncate max-w-full">
                             {dName}
                           </span>
@@ -613,7 +624,10 @@ export default function App() {
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900/75 hover:bg-slate-800 border border-amber-400/35 text-xs text-amber-200 transition-colors"
                   >
                     <Trophy className="w-3.5 h-3.5 text-amber-300" />
-                    <span>実績・記録 ({Object.keys(hud.meta.unlockedAchievements).length}/12)</span>
+                    <span>
+                      実績・装飾 ({Object.keys(hud.meta.unlockedAchievements).length}/12 ·{' '}
+                      {Object.keys(hud.meta.unlockedAccessories).length}/{ACCESSORIES.length})
+                    </span>
                   </button>
                 </div>
 
@@ -625,7 +639,12 @@ export default function App() {
                         onClick={() => engineRef.current?.loadGame(hud.saveInfo?.slot)}
                         className="flex-1 flex items-center gap-3 px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 active:scale-[0.99] text-white text-left transition-all min-w-0"
                       >
-                        <CountryBallIcon flagId={hud.saveInfo.playerNationId} size={28} mood="happy" />
+                        <CountryBallIcon
+                          flagId={hud.saveInfo.playerNationId}
+                          size={30}
+                          mood="happy"
+                          accessory={getDisplayedAccessory(hud.meta, hud.saveInfo.playerNationId)}
+                        />
                         <div className="min-w-0 flex-1">
                           <div className="text-xs font-semibold leading-tight truncate">
                             続きから再開［枠{hud.saveInfo.slot + 1}］（{SCENARIOS[hud.saveInfo.scenario]?.nationNameOverrides[hud.saveInfo.playerNationId] ?? NATION_MAP[hud.saveInfo.playerNationId]?.name ?? '国家'}）
@@ -682,8 +701,9 @@ export default function App() {
               <div className="w-full max-w-md bg-[#111e30] border border-white/15 rounded-2xl p-6 sm:p-8 text-center shadow-2xl">
                 <CountryBallIcon
                   flagId={playerDef.id}
-                  size={64}
+                  size={74}
                   mood={hud.state === 'VICTORY' ? 'happy' : 'hurt'}
+                  accessory={getDisplayedAccessory(hud.meta, playerDef.id)}
                   className="mx-auto mb-3"
                 />
                 <p
@@ -698,11 +718,20 @@ export default function App() {
                     : '国家滅亡'}
                 </p>
                 <h2
-                  className="text-3xl font-bold text-slate-50 mb-5"
+                  className="text-3xl font-bold text-slate-50 mb-4"
                   style={{ fontFamily: 'var(--font-display)' }}
                 >
                   {hud.state === 'VICTORY' ? '勝利！' : '敗北'}
                 </h2>
+
+                {hud.state === 'VICTORY' && hud.latestAccessory ? (
+                  <div className="mb-4 px-3.5 py-2 rounded-xl bg-amber-500/18 border border-amber-400/55 text-xs text-amber-100">
+                    <div className="font-bold text-amber-300">アクセサリ解放！</div>
+                    <div className="mt-0.5">
+                      「{hud.latestAccessory.name}」を手に入れました！
+                    </div>
+                  </div>
+                ) : null}
 
                 <dl className="grid grid-cols-2 gap-3 text-center mb-6 border-y border-white/10 py-4">
                   <div>
@@ -795,6 +824,11 @@ export default function App() {
       {showAchievements && hud ? (
         <AchievementsModal
           meta={hud.meta}
+          currentNationId={hud.playerNationId}
+          currentNationName={playerDisplayName}
+          onEquipAccessory={(nationId, accessory) => {
+            engineRef.current?.setEquippedAccessory(nationId, accessory);
+          }}
           onClose={() => setShowAchievements(false)}
         />
       ) : null}

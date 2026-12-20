@@ -1,4 +1,6 @@
 import type {
+  AccessoryDef,
+  AccessoryId,
   AchievementDef,
   ActiveWorldEvent,
   BubbleIcon,
@@ -877,28 +879,129 @@ export const ACHIEVEMENTS: AchievementDef[] = [
   { id: 'hard_win', title: '伝説の総帥', desc: '難易度「難しい」で勝利する', icon: 'shield' },
 ];
 
+export const ACCESSORIES: AccessoryDef[] = [
+  { id: 'kabuto', name: '武将の兜', desc: '日本クリアで解放', nationId: '392' },
+  { id: 'sunglasses', name: 'サングラス', desc: 'アメリカクリアで解放', nationId: '840' },
+  { id: 'tophat_monocle', name: 'シルクハットと片眼鏡', desc: 'イギリスクリアで解放', nationId: '826' },
+  { id: 'beret', name: 'ベレー帽', desc: 'フランスクリアで解放', nationId: '250' },
+  { id: 'pickelhaube', name: 'ピッケルハウベ', desc: 'ドイツクリアで解放', nationId: '276' },
+  { id: 'ushanka', name: 'ウシャンカ', desc: 'ロシアクリアで解放', nationId: '643' },
+  { id: 'bamboo_hat', name: 'すげ笠', desc: '中国クリアで解放', nationId: '156' },
+  { id: 'turban', name: 'ターバン', desc: 'インドクリアで解放', nationId: '356' },
+  { id: 'chef_hat', name: 'コック帽', desc: 'イタリアクリアで解放', nationId: '380' },
+  { id: 'fez', name: 'フェズ帽', desc: 'トルコクリアで解放', nationId: '792' },
+  { id: 'gat', name: 'カッ（韓帽）', desc: '韓国クリアで解放', nationId: '410' },
+  { id: 'carnival', name: 'カーニバルの羽根冠', desc: 'ブラジルクリアで解放', nationId: '076' },
+  { id: 'safari_hat', name: 'ブッシュハット', desc: 'オーストラリアクリアで解放', nationId: '036' },
+  { id: 'hussar_wings', name: 'フサリアの翼', desc: 'ポーランドクリアで解放', nationId: '616' },
+  { id: 'alpine_hat', name: '羽根つき軍帽', desc: 'オーストリアクリアで解放', nationId: '040' },
+  { id: 'sajkaca', name: 'シャイカーチャ', desc: 'セルビアクリアで解放', nationId: '688' },
+  { id: 'viking_helmet', name: 'バイキング兜', desc: 'スウェーデンクリアで解放', nationId: '752' },
+  { id: 'montera', name: '闘牛士の帽子', desc: 'スペインクリアで解放', nationId: '724' },
+  { id: 'tricorn', name: '探検家の三角帽', desc: 'ポルトガルクリアで解放', nationId: '620' },
+  { id: 'tulip', name: 'チューリップ', desc: 'オランダクリアで解放', nationId: '528' },
+  { id: 'laurel', name: '黄金の月桂冠', desc: 'その他の国でクリアすると解放', nationId: '' },
+];
+
+export const ACCESSORY_MAP: Record<AccessoryId, AccessoryDef> = Object.fromEntries(
+  ACCESSORIES.map((a) => [a.id, a])
+) as Record<AccessoryId, AccessoryDef>;
+
+const NATION_ACCESSORY_ID: Record<string, AccessoryId> = Object.fromEntries(
+  ACCESSORIES.filter((a) => a.nationId).map((a) => [a.nationId, a.id])
+) as Record<string, AccessoryId>;
+
+export function getAccessoryForNation(nationId: string): AccessoryDef {
+  const id = NATION_ACCESSORY_ID[nationId] ?? 'laurel';
+  return ACCESSORY_MAP[id];
+}
+
+export function getDisplayedAccessory(
+  meta: GameMetaData | null | undefined,
+  nationId: string
+): AccessoryId | null {
+  if (!meta) return null;
+  const equipped = meta.equippedAccessories?.[nationId];
+  if (equipped === 'none') return null;
+  if (equipped && ACCESSORY_MAP[equipped] && meta.unlockedAccessories?.[equipped]) {
+    return equipped;
+  }
+  // Auto-display a nation's signature accessory once unlocked via clearing with that nation
+  const sigId = NATION_ACCESSORY_ID[nationId];
+  if (sigId && meta.unlockedAccessories?.[sigId]) {
+    return sigId;
+  }
+  if (meta.clearedNations?.includes(nationId) && meta.unlockedAccessories?.laurel) {
+    return 'laurel';
+  }
+  return null;
+}
+
 export const META_STORAGE_KEY = 'countryballs_ww_meta_v1';
+
+function createEmptyMeta(): GameMetaData {
+  return {
+    unlockedAchievements: {},
+    records: [],
+    clearedScenarios: [],
+    unlockedAccessories: {},
+    equippedAccessories: {},
+    clearedNations: [],
+  };
+}
 
 export function loadGameMeta(): GameMetaData {
   if (typeof window === 'undefined') {
-    return { unlockedAchievements: {}, records: [], clearedScenarios: [] };
+    return createEmptyMeta();
   }
   try {
     const raw = window.localStorage.getItem(META_STORAGE_KEY);
-    if (!raw) return { unlockedAchievements: {}, records: [], clearedScenarios: [] };
+    if (!raw) return createEmptyMeta();
     const parsed = JSON.parse(raw) as Partial<GameMetaData>;
+    const records = Array.isArray(parsed.records) ? parsed.records.slice(0, 30) : [];
+    const clearedNations = Array.isArray(parsed.clearedNations)
+      ? Array.from(new Set(parsed.clearedNations.filter((id): id is string => typeof id === 'string')))
+      : [];
+    const unlockedAccessories: Record<string, number> =
+      parsed.unlockedAccessories && typeof parsed.unlockedAccessories === 'object'
+        ? { ...parsed.unlockedAccessories }
+        : {};
+    const equippedAccessories: Record<string, AccessoryId | 'none'> = {};
+    if (parsed.equippedAccessories && typeof parsed.equippedAccessories === 'object') {
+      for (const [k, v] of Object.entries(parsed.equippedAccessories)) {
+        if (v === 'none' || (typeof v === 'string' && v in ACCESSORY_MAP)) {
+          equippedAccessories[k] = v as AccessoryId | 'none';
+        }
+      }
+    }
+
+    // Retro-unlock accessories for nations already cleared in prior victory records
+    for (const rec of records) {
+      if (!rec || typeof rec.nationId !== 'string') continue;
+      if (!clearedNations.includes(rec.nationId)) {
+        clearedNations.push(rec.nationId);
+      }
+      const acc = getAccessoryForNation(rec.nationId);
+      if (!unlockedAccessories[acc.id]) {
+        unlockedAccessories[acc.id] = rec.date || Date.now();
+      }
+    }
+
     return {
       unlockedAchievements:
         parsed.unlockedAchievements && typeof parsed.unlockedAchievements === 'object'
           ? parsed.unlockedAchievements
           : {},
-      records: Array.isArray(parsed.records) ? parsed.records.slice(0, 30) : [],
+      records,
       clearedScenarios: Array.isArray(parsed.clearedScenarios)
         ? parsed.clearedScenarios.filter((s): s is ScenarioId => s in SCENARIOS)
         : [],
+      unlockedAccessories,
+      equippedAccessories,
+      clearedNations,
     };
   } catch {
-    return { unlockedAchievements: {}, records: [], clearedScenarios: [] };
+    return createEmptyMeta();
   }
 }
 
@@ -911,11 +1014,23 @@ export function saveGameMeta(meta: GameMetaData): void {
   }
 }
 
-export function addVictoryRecord(meta: GameMetaData, rec: VictoryRecord): void {
+export function addVictoryRecord(meta: GameMetaData, rec: VictoryRecord): AccessoryDef | null {
   meta.records.push(rec);
   meta.records.sort((a, b) => a.elapsedSeconds - b.elapsedSeconds);
   if (meta.records.length > 25) meta.records.length = 25;
   if (!meta.clearedScenarios.includes(rec.scenario)) {
     meta.clearedScenarios.push(rec.scenario);
   }
+  if (!meta.clearedNations.includes(rec.nationId)) {
+    meta.clearedNations.push(rec.nationId);
+  }
+  const acc = getAccessoryForNation(rec.nationId);
+  if (!meta.unlockedAccessories[acc.id]) {
+    meta.unlockedAccessories[acc.id] = rec.date;
+    if (!meta.equippedAccessories[rec.nationId]) {
+      meta.equippedAccessories[rec.nationId] = acc.id;
+    }
+    return acc;
+  }
+  return null;
 }
