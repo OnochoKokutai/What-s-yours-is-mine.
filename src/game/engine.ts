@@ -1,0 +1,3478 @@
+import { drawCountryBall } from './drawBall';
+import {
+  ACHIEVEMENTS,
+  SCENARIOS,
+  WORLD_EVENTS,
+  BUBBLE_LINES,
+  addVictoryRecord,
+  getNationTrait,
+  instantiateWorldEvent,
+  loadGameMeta,
+  pickLine,
+  saveGameMeta,
+} from './gameContent';
+import { SoundEngine } from './sound';
+import type {
+  AchievementDef,
+  ActiveWorldEvent,
+  AlliedPing,
+  ArtilleryShell,
+  BallMood,
+  BubbleIcon,
+  Difficulty,
+  DiplomaticStatus,
+  FloatingLabel,
+  GameMetaData,
+  GameState,
+  HudSnapshot,
+  MapParticle,
+  MarchingSquad,
+  NationState,
+  NewsEntry,
+  ProvinceState,
+  RelationState,
+  SaveSummary,
+  ScenarioId,
+  SpeechBubble,
+  TimelapseFrame,
+} from './types';
+import {
+  GRATICULE_PATH_STR,
+  MAP_HEIGHT,
+  MAP_WIDTH,
+  NATION_MAP,
+  NATIONS,
+  PROVINCE_MAP,
+  PROVINCES,
+  SPHERE_PATH_STR,
+  projectLonLat,
+} from './worldData';
+
+const STORAGE_KEY = 'countryballs_ww_best_v2';
+const SAVE_SLOT_KEYS = [
+  'countryballs_ww_save_v1', // スロット1（既存セーブデータをそのまま保持）
+  'countryballs_ww_save_slot_1',
+  'countryballs_ww_save_slot_2',
+  'countryballs_ww_save_slot_3',
+  'countryballs_ww_save_slot_4',
+] as const;
+export const MAX_SAVE_SLOTS = SAVE_SLOT_KEYS.length;
+const AUTO_SAVE_INTERVAL = 30;
+const CONQUEST_RATIO = 0.65;
+const MAX_TIMELAPSE_FRAMES = 120;
+
+function clampSaveSlot(slot: number): number {
+  if (!Number.isFinite(slot)) return 0;
+  return Math.max(0, Math.min(MAX_SAVE_SLOTS - 1, Math.floor(slot)));
+}
+
+function getSaveKey(slot: number): string {
+  return SAVE_SLOT_KEYS[clampSaveSlot(slot)];
+}
+
+interface SavePayload {
+  version: 1;
+  savedAt: number;
+  playerNationId: string;
+  difficulty: Difficulty;
+  scenario?: ScenarioId;
+  speed: 0 | 1 | 2;
+  elapsedSeconds: number;
+  sendRatio: 0.25 | 0.5 | 0.75 | 1;
+  selectedProvinceId: string | null;
+  camX: number;
+  camY: number;
+  zoom: number;
+  nextId: number;
+  defcon?: 1 | 2 | 3 | 4 | 5;
+  nukeThreat?: number;
+  nukesUsed?: number;
+  activeEvent?: ActiveWorldEvent | null;
+  alliedPing?: AlliedPing | null;
+  timelapse?: TimelapseFrame[];
+  nations: Record<string, NationState>;
+  provinces: Record<string, ProvinceState>;
+  relations: Record<string, RelationState>;
+  squads: MarchingSquad[];
+  shells: ArtilleryShell[];
+  news: NewsEntry[];
+  stats: {
+    captures: number;
+    enemiesDefeated: number;
+    alliancesFormed: number;
+    nukesUsed?: number;
+    bestWinSeconds: number | null;
+  };
+}
+
+function readSavePayload(slot: number): SavePayload | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(getSaveKey(slot));
+    if (!raw) return null;
+    const data = JSON.parse(raw) as Partial<SavePayload>;
+    if (
+      !data ||
+      data.version !== 1 ||
+      typeof data.playerNationId !== 'string' ||
+      !NATION_MAP[data.playerNationId] ||
+      !data.nations ||
+      !data.provinces ||
+      !data.relations
+    ) {
+      return null;
+    }
+    return data as SavePayload;
+  } catch {
+    return null;
+  }
+}
+
+function buildSaveSummary(payload: SavePayload | null, slot: number): SaveSummary | null {
+  if (!payload) return null;
+  let playerProvinces = 0;
+  for (const p of Object.values(payload.provinces)) {
+    if (p && p.ownerId === payload.playerNationId) playerProvinces += 1;
+  }
+  const scenario: ScenarioId =
+    payload.scenario && payload.scenario in SCENARIOS ? payload.scenario : 'modern';
+  return {
+    slot: clampSaveSlot(slot),
+    savedAt: Number.isFinite(payload.savedAt) ? payload.savedAt : Date.now(),
+    playerNationId: payload.playerNationId,
+    scenario,
+    difficulty:
+      payload.difficulty === 'easy' || payload.difficulty === 'hard'
+        ? payload.difficulty
+        : 'normal',
+    elapsedSeconds: Math.max(0, Math.floor(Number(payload.elapsedSeconds) || 0)),
+    playerProvinces,
+    totalProvinces: PROVINCES.length,
+  };
+}
+
+export const COSTS = {
+  economy: (lv: number) => 55 + lv * 45,
+  agri: (lv: number) => 45 + lv * 38,
+  factory: (lv: number) => 65 + lv * 52,
+  festival: 45,
+  moveCapital: 250,
+  recruit: 50,
+  recruitFood: 20,
+  fort: (lv: number) => 55 + lv * 48,
+  artillery: 85,
+  nuke: 100000,
+  techAttack: (lv: number) => 85 + lv * 65,
+  techDefense: (lv: number) => 80 + lv * 60,
+  techSpeed: (lv: number) => 70 + lv * 55,
+  gift: 60,
+  nap: 45,
+  peace: 75,
+  callAlly: 40,
+};
+
+function loadBestWin(): number | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return null;
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveBestWin(seconds: number): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const prev = loadBestWin();
+    if (prev === null || seconds < prev) {
+      window.localStorage.setItem(STORAGE_KEY, String(Math.round(seconds)));
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+// Major regional powers given larger starting armies & visibility priority
+const MAJOR_POWERS = new Set([
+  '392', // Japan
+  '840', // USA
+  '156', // China
+  '643', // Russia
+  '276', // Germany
+  '250', // France
+  '826', // UK
+  '076', // Brazil
+  '356', // India
+  '036', // Australia
+  '124', // Canada
+  '032', // Argentina
+  '792', // Turkey
+  '818', // Egypt
+  '710', // South Africa
+  '484', // Mexico
+  '360', // Indonesia
+  '380', // Italy
+  '724', // Spain
+  '616', // Poland
+  '804', // Ukraine
+  '682', // Saudi Arabia
+  '364', // Iran
+  '410', // South Korea
+]);
+
+export class WorldWarEngine {
+  private canvas: HTMLCanvasElement;
+  private ctx: CanvasRenderingContext2D;
+  private sound = new SoundEngine();
+  private onHudChange: (snapshot: HudSnapshot) => void;
+
+  // Cached Path2D objects for real-world rendering & hit-testing
+  private spherePath: Path2D;
+  private graticulePath: Path2D;
+  private provPaths: Map<string, Path2D> = new Map();
+
+  // Fixed 2x supersampled world-space map caches (ZERO re-baking during pan/zoom!)
+  private readonly cacheScale = 2;
+  private terrainCacheCanvas: HTMLCanvasElement;
+  private terrainCacheCtx: CanvasRenderingContext2D;
+  private worldMapCanvas: HTMLCanvasElement;
+  private worldMapCtx: CanvasRenderingContext2D;
+  private cacheDirty = true;
+  private cacheLastBakeTs = 0;
+
+  private rafId: number | null = null;
+  private lastTs = 0;
+  private animTime = 0;
+  private lastHudEmit = 0;
+
+  // Camera state (logical map coordinates at center + zoom factor)
+  private camX = MAP_WIDTH / 2;
+  private camY = MAP_HEIGHT / 2;
+  private zoom = 1;
+  private targetCamX = MAP_WIDTH / 2;
+  private targetCamY = MAP_HEIGHT / 2;
+  private targetZoom = 1;
+
+  private state: GameState = 'TITLE_MENU';
+  private scenario: ScenarioId = 'modern';
+  private difficulty: Difficulty = 'normal';
+  private speed: 0 | 1 | 2 = 1;
+  private elapsedSeconds = 0;
+  private playerNationId = '392'; // Japan ISO code
+  private sendRatio: 0.25 | 0.5 | 0.75 | 1 = 0.5;
+  private victoryReason: 'conquest' | 'coalition' | null = null;
+  private conquestTarget = Math.ceil(PROVINCES.length * CONQUEST_RATIO);
+
+  // New global systems
+  private defcon: 1 | 2 | 3 | 4 | 5 = 5;
+  private nukeThreat = 0;
+  private incomingNukeAlert: string | null = null;
+  private activeEvent: ActiveWorldEvent | null = null;
+  private nextEventTimer = 34;
+  private alliedPing: AlliedPing | null = null;
+  private speechBubbles: SpeechBubble[] = [];
+  private timelapseFrames: TimelapseFrame[] = [];
+  private timelapseTimer = 0;
+  private meta: GameMetaData = loadGameMeta();
+  private latestAchievement: AchievementDef | null = null;
+  private achievementToastTimer = 0;
+
+  private nations: Record<string, NationState> = {};
+  private provinces: Record<string, ProvinceState> = {};
+  private relations: Record<string, RelationState> = {};
+  private squads: MarchingSquad[] = [];
+  private shells: ArtilleryShell[] = [];
+  private particles: MapParticle[] = [];
+  private labels: FloatingLabel[] = [];
+  private news: NewsEntry[] = [];
+
+  private nextId = 1;
+  private selectedProvinceId: string | null = '392';
+  private hoveredProvinceId: string | null = null;
+
+  // Pointer interaction state
+  private dragFromId: string | null = null;
+  private isPanning = false;
+  private panStartScreenX = 0;
+  private panStartScreenY = 0;
+  private panStartCamX = 0;
+  private panStartCamY = 0;
+  private panMoved = false;
+  private pointerMapX = 0;
+  private pointerMapY = 0;
+  private lastHoverTestTs = 0;
+  private lastHoverX = -999;
+  private lastHoverY = -999;
+  private shakeTime = 0;
+  private nukeFlash = 0;
+
+  private stats = {
+    captures: 0,
+    enemiesDefeated: 0,
+    alliancesFormed: 0,
+    nukesUsed: 0,
+    bestWinSeconds: loadBestWin(),
+  };
+
+  private saveSlots: Array<SaveSummary | null> = Array.from({ length: MAX_SAVE_SLOTS }, () => null);
+  private activeSaveSlot: number | null = null;
+  private saveInfo: SaveSummary | null = null;
+  private lastSavedAt: number | null = null;
+  private autoSaveTimer = 0;
+
+  private prefersReducedMotion = false;
+
+  constructor(canvas: HTMLCanvasElement, onHudChange: (snapshot: HudSnapshot) => void) {
+    this.canvas = canvas;
+    const context = canvas.getContext('2d');
+    if (!context) throw new Error('Failed to create 2D context');
+    this.ctx = context;
+    this.onHudChange = onHudChange;
+    this.prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    this.spherePath = new Path2D(SPHERE_PATH_STR);
+    this.graticulePath = new Path2D(GRATICULE_PATH_STR);
+    for (const p of PROVINCES) {
+      this.provPaths.set(p.id, new Path2D(p.pathStr));
+    }
+
+    this.terrainCacheCanvas = document.createElement('canvas');
+    this.terrainCacheCanvas.width = MAP_WIDTH * this.cacheScale;
+    this.terrainCacheCanvas.height = MAP_HEIGHT * this.cacheScale;
+    const tCtx = this.terrainCacheCanvas.getContext('2d');
+    if (!tCtx) throw new Error('Failed to create terrain cache context');
+    this.terrainCacheCtx = tCtx;
+
+    this.worldMapCanvas = document.createElement('canvas');
+    this.worldMapCanvas.width = MAP_WIDTH * this.cacheScale;
+    this.worldMapCanvas.height = MAP_HEIGHT * this.cacheScale;
+    const wCtx = this.worldMapCanvas.getContext('2d');
+    if (!wCtx) throw new Error('Failed to create world map cache context');
+    this.worldMapCtx = wCtx;
+
+    this.bakeStaticTerrain();
+    this.resize();
+    this.refreshSaveSlots();
+    this.initWorld(this.playerNationId, this.difficulty);
+    this.focusJapanImmediate();
+    this.emitHud(true);
+  }
+
+  private focusJapanImmediate(): void {
+    const jp = PROVINCE_MAP['392'];
+    if (!jp) return;
+    this.targetZoom = 5.0;
+    this.targetCamX = jp.x;
+    this.targetCamY = jp.y;
+    this.clampCamera();
+    this.camX = this.targetCamX;
+    this.camY = this.targetCamY;
+    this.zoom = this.targetZoom;
+  }
+
+  public startLoop(): void {
+    if (this.rafId !== null) return;
+    this.lastTs = performance.now();
+    const tick = (now: number) => {
+      const rawDt = Math.min(0.05, Math.max(0, (now - this.lastTs) / 1000));
+      this.lastTs = now;
+      this.animTime += rawDt;
+
+      // Frame-rate independent smooth camera interpolation (panning bypasses lerp for 1:1 response)
+      if (!this.isPanning) {
+        const lerp = this.prefersReducedMotion ? 1 : 1 - Math.exp(-rawDt * 13);
+        this.camX += (this.targetCamX - this.camX) * lerp;
+        this.camY += (this.targetCamY - this.camY) * lerp;
+        this.zoom += (this.targetZoom - this.zoom) * lerp;
+        if (Math.abs(this.targetCamX - this.camX) < 0.05) this.camX = this.targetCamX;
+        if (Math.abs(this.targetCamY - this.camY) < 0.05) this.camY = this.targetCamY;
+        if (Math.abs(this.targetZoom - this.zoom) < 0.0005) this.zoom = this.targetZoom;
+      }
+
+      if (this.state === 'PLAYING' && this.speed > 0) {
+        this.step(rawDt * this.speed);
+      } else if (this.state === 'TITLE_MENU') {
+        this.stepVisualsOnly(rawDt);
+      } else {
+        this.stepVisualsOnly(rawDt * 0.5);
+      }
+
+      this.render();
+      if (now - this.lastHudEmit > 160) {
+        this.emitHud(false);
+        this.lastHudEmit = now;
+      }
+      this.rafId = window.requestAnimationFrame(tick);
+    };
+    this.rafId = window.requestAnimationFrame(tick);
+  }
+
+  public stopLoop(): void {
+    if (this.rafId !== null) {
+      window.cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+  }
+
+  private dpr = 1;
+  private cssWidth = MAP_WIDTH;
+  private cssHeight = MAP_HEIGHT;
+
+  public resize(): void {
+    const rect = this.canvas.getBoundingClientRect();
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(320, Math.round(rect.width || MAP_WIDTH));
+    const h = Math.max(200, Math.round(rect.height || MAP_HEIGHT));
+    this.dpr = dpr;
+    this.cssWidth = w;
+    this.cssHeight = h;
+    const bw = Math.round(w * dpr);
+    const bh = Math.round(h * dpr);
+    if (this.canvas.width !== bw || this.canvas.height !== bh) {
+      this.canvas.width = bw;
+      this.canvas.height = bh;
+    }
+  }
+
+  private markMapDirty(): void {
+    this.cacheDirty = true;
+  }
+
+  // Camera helpers
+  private clampCamera(): void {
+    const halfW = MAP_WIDTH / (2 * this.targetZoom);
+    const halfH = MAP_HEIGHT / (2 * this.targetZoom);
+    const minX = Math.min(MAP_WIDTH / 2, halfW);
+    const maxX = Math.max(MAP_WIDTH / 2, MAP_WIDTH - halfW);
+    const minY = Math.min(MAP_HEIGHT / 2, halfH);
+    const maxY = Math.max(MAP_HEIGHT / 2, MAP_HEIGHT - halfH);
+    this.targetCamX = Math.max(minX, Math.min(maxX, this.targetCamX));
+    this.targetCamY = Math.max(minY, Math.min(maxY, this.targetCamY));
+  }
+
+  public focusRegion(lon: number, lat: number, zoom: number): void {
+    const [mx, my] = projectLonLat(lon, lat);
+    this.targetZoom = Math.max(1, Math.min(14, zoom));
+    this.targetCamX = mx;
+    this.targetCamY = my;
+    this.clampCamera();
+    this.sound.playClick();
+  }
+
+  public focusProvince(provId: string, zoomLevel?: number): void {
+    const p = PROVINCE_MAP[provId];
+    if (!p) return;
+    const z = zoomLevel ?? (p.area < 140 ? 3.4 : p.area < 450 ? 2.4 : p.area < 1500 ? 1.85 : 1.45);
+    this.targetZoom = Math.max(1, Math.min(14, z));
+    this.targetCamX = p.x;
+    this.targetCamY = p.y;
+    this.clampCamera();
+  }
+
+  public zoomBy(factor: number): void {
+    this.targetZoom = Math.max(1, Math.min(14, this.targetZoom * factor));
+    this.clampCamera();
+    this.emitHud(true);
+  }
+
+  public resetCamera(): void {
+    this.targetZoom = 1;
+    this.targetCamX = MAP_WIDTH / 2;
+    this.targetCamY = MAP_HEIGHT / 2;
+    this.sound.playClick();
+    this.emitHud(true);
+  }
+
+  private getCanvasTransform(): { scale: number; offsetX: number; offsetY: number } {
+    const cw = this.canvas.width;
+    const ch = this.canvas.height;
+    const fitScale = Math.min(cw / MAP_WIDTH, ch / MAP_HEIGHT);
+    const scale = fitScale * this.zoom;
+    const offsetX = cw / 2 - this.camX * scale;
+    const offsetY = ch / 2 - this.camY * scale;
+    return { scale, offsetX, offsetY };
+  }
+
+  private clientToMap(clientX: number, clientY: number): { x: number; y: number } {
+    const rect = this.canvas.getBoundingClientRect();
+    const dprX = this.canvas.width / Math.max(1, rect.width);
+    const dprY = this.canvas.height / Math.max(1, rect.height);
+    const px = (clientX - rect.left) * dprX;
+    const py = (clientY - rect.top) * dprY;
+    const { scale, offsetX, offsetY } = this.getCanvasTransform();
+    return {
+      x: (px - offsetX) / scale,
+      y: (py - offsetY) / scale,
+    };
+  }
+
+  private relKey(a: string, b: string): string {
+    return a < b ? `${a}:${b}` : `${b}:${a}`;
+  }
+
+  private getRelation(a: string, b: string): RelationState {
+    const key = this.relKey(a, b);
+    if (!this.relations[key]) {
+      this.relations[key] = {
+        status: 'neutral',
+        opinion: Math.floor((Math.random() - 0.5) * 32),
+        napTimer: 0,
+        warTime: 0,
+        giftCooldown: 0,
+      };
+    }
+    return this.relations[key];
+  }
+
+  private pushNews(text: string, tone: NewsEntry['tone']): void {
+    this.news.unshift({ id: this.nextId++, text, tone, time: this.elapsedSeconds });
+    if (this.news.length > 20) this.news.length = 20;
+  }
+
+  private getNationName(nationId: string): string {
+    return SCENARIOS[this.scenario].nationNameOverrides[nationId] ?? NATION_MAP[nationId]?.name ?? nationId;
+  }
+
+  private getNationAccent(nationId: string): string {
+    return SCENARIOS[this.scenario].nationAccentOverrides[nationId] ?? NATION_MAP[nationId]?.accent ?? '#64748B';
+  }
+
+  private getNukeCost(nationId: string): number {
+    const trait = getNationTrait(nationId);
+    const scen = SCENARIOS[this.scenario];
+    return Math.round(COSTS.nuke * (trait.nukeCostMult ?? 1) * scen.nukeCostMult);
+  }
+
+  public getTimelapseFrames(): TimelapseFrame[] {
+    return this.timelapseFrames;
+  }
+
+  public getScenarioAccent(nationId: string): string {
+    return this.getNationAccent(nationId);
+  }
+
+  public getScenarioNationName(nationId: string): string {
+    return this.getNationName(nationId);
+  }
+
+  private recordTimelapseFrame(force = false): void {
+    if (!force && this.timelapseFrames.length > 0) {
+      const last = this.timelapseFrames[this.timelapseFrames.length - 1];
+      if (this.elapsedSeconds - last.t < 7.5) return;
+    }
+    const owners: Record<string, string> = {};
+    for (const [id, p] of Object.entries(this.provinces)) {
+      owners[id] = p.ownerId;
+    }
+    this.timelapseFrames.push({ t: Math.floor(this.elapsedSeconds), owners });
+    if (this.timelapseFrames.length > MAX_TIMELAPSE_FRAMES) {
+      // Keep first frame, thin out every other older frame, keep tail crisp
+      const kept: TimelapseFrame[] = [this.timelapseFrames[0]];
+      for (let i = 1; i < this.timelapseFrames.length - 20; i += 2) {
+        kept.push(this.timelapseFrames[i]);
+      }
+      for (let i = this.timelapseFrames.length - 20; i < this.timelapseFrames.length; i++) {
+        kept.push(this.timelapseFrames[i]);
+      }
+      this.timelapseFrames = kept;
+    }
+  }
+
+  private spawnBubble(
+    provinceId: string,
+    text: string,
+    options?: { icon?: BubbleIcon; tone?: SpeechBubble['tone']; duration?: number }
+  ): void {
+    if (!this.provinces[provinceId]) return;
+    // Replace any existing bubble on the same province to keep the map readable
+    this.speechBubbles = this.speechBubbles.filter((b) => b.provinceId !== provinceId);
+    this.speechBubbles.push({
+      id: this.nextId++,
+      provinceId,
+      text,
+      icon: options?.icon,
+      tone: options?.tone ?? 'normal',
+      life: 0,
+      maxLife: options?.duration ?? 3.4,
+    });
+    if (this.speechBubbles.length > 10) {
+      this.speechBubbles.shift();
+    }
+  }
+
+  private unlockAchievement(id: string): void {
+    if (this.meta.unlockedAchievements[id]) return;
+    const def = ACHIEVEMENTS.find((a) => a.id === id);
+    if (!def) return;
+    this.meta.unlockedAchievements[id] = Date.now();
+    saveGameMeta(this.meta);
+    this.latestAchievement = def;
+    this.achievementToastTimer = 4.6;
+    this.sound.playAchievement();
+    this.pushNews(`実績解除：「${def.title}」`, 'peace');
+    this.emitHud(true);
+  }
+
+  private initWorld(playerId: string, diff: Difficulty, scenarioId?: ScenarioId): void {
+    this.scenario = scenarioId && scenarioId in SCENARIOS ? scenarioId : this.scenario;
+    const scen = SCENARIOS[this.scenario];
+    this.playerNationId = NATION_MAP[playerId] ? playerId : scen.defaultFocusNation;
+    this.difficulty = diff;
+    this.elapsedSeconds = 0;
+    this.victoryReason = null;
+    this.speed = 1;
+    this.defcon = 5;
+    this.nukeThreat = 0;
+    this.incomingNukeAlert = null;
+    this.activeEvent = null;
+    this.nextEventTimer = 32 + Math.random() * 16;
+    this.alliedPing = null;
+    this.speechBubbles = [];
+    this.timelapseFrames = [];
+    this.timelapseTimer = 0;
+    this.squads = [];
+    this.shells = [];
+    this.particles = [];
+    this.labels = [];
+    this.news = [];
+    this.stats = {
+      captures: 0,
+      enemiesDefeated: 0,
+      alliancesFormed: 0,
+      nukesUsed: 0,
+      bestWinSeconds: loadBestWin(),
+    };
+
+    const aiBaseTroops = diff === 'easy' ? 10 : diff === 'hard' ? 22 : 14;
+    const aiStartGold = diff === 'easy' ? 70 : diff === 'hard' ? 190 : 110;
+
+    this.nations = {};
+    for (const n of NATIONS) {
+      const isPlayer = n.id === this.playerNationId;
+      const isMajor = MAJOR_POWERS.has(n.id);
+      const trait = getNationTrait(n.id);
+      const boost = scen.startBoosts[n.id];
+      const baseGold = isPlayer ? 220 : isMajor ? aiStartGold + 40 : aiStartGold * 0.75;
+      this.nations[n.id] = {
+        id: n.id,
+        gold: baseGold + (trait.startGoldBonus ?? 0) + (boost?.gold ?? 0),
+        food: (isPlayer ? 160 : isMajor ? 115 : 80) + (trait.tier === 'superpower' ? 60 : trait.tier === 'great' ? 30 : 0),
+        tech: { attackLv: 1, defenseLv: 1, speedLv: 1 },
+        eliminated: false,
+        aiTimer: 2.0 + Math.random() * 7.5,
+      };
+    }
+
+    // Track first owned province per nation so each empire gets a true capital
+    const capitalAssigned = new Set<string>();
+    this.provinces = {};
+    for (const p of PROVINCES) {
+      const ownerId =
+        scen.initialOwners[p.id] && NATION_MAP[scen.initialOwners[p.id]]
+          ? scen.initialOwners[p.id]
+          : p.startingOwner;
+      const isPlayer = ownerId === this.playerNationId;
+      const isMajor = MAJOR_POWERS.has(ownerId);
+      const trait = getNationTrait(ownerId);
+      const boost = scen.startBoosts[ownerId];
+      const isHomeland = p.id === ownerId;
+      const areaFactor = Math.min(8, Math.floor(Math.sqrt(p.area) * 0.12));
+
+      const baseTroops = isPlayer
+        ? 28
+        : (isMajor ? aiBaseTroops + 5 : aiBaseTroops - 2) + areaFactor;
+      const homelandBonus = isHomeland ? (trait.startTroopBonus ?? 0) + (boost?.troops ?? 0) : Math.round(((trait.startTroopBonus ?? 0) + (boost?.troops ?? 0)) * 0.35);
+
+      const shouldBeCapital = isHomeland || !capitalAssigned.has(ownerId);
+      if (isHomeland) capitalAssigned.add(ownerId);
+
+      this.provinces[p.id] = {
+        id: p.id,
+        ownerId,
+        troops: Math.max(6, baseTroops + homelandBonus),
+        economyLv: Math.min(5, Math.max(isMajor || isPlayer ? 2 : 1, isHomeland ? (trait.startEconLv ?? 1) + (boost?.econ ?? 0) : 1)),
+        agriLv: Math.min(5, Math.max(isMajor || isPlayer ? 2 : 1, isHomeland ? (trait.startAgriLv ?? 1) + (boost?.agri ?? 0) : 1)),
+        factoryLv: Math.min(5, Math.max(1, isHomeland ? (trait.startFactoryLv ?? 1) + (boost?.factory ?? 0) : 1)),
+        fortLv: Math.min(4, isHomeland ? (trait.startFortLv ?? 0) + (boost?.fort ?? 0) : 0),
+        morale: isPlayer ? 84 : 74,
+        isCapital: shouldBeCapital && isHomeland,
+        hitFlash: 0,
+        moodTimer: 0,
+        lastMood: 'calm',
+        captureFlash: 0,
+      };
+    }
+
+    // Mark eliminated nations (whose homeland starts annexed in historical scenarios)
+    for (const n of NATIONS) {
+      const hasLand = Object.values(this.provinces).some((p) => p.ownerId === n.id);
+      this.nations[n.id].eliminated = !hasLand;
+      if (hasLand && !capitalAssigned.has(n.id)) {
+        const first = Object.values(this.provinces).find((p) => p.ownerId === n.id);
+        if (first) first.isCapital = true;
+      }
+    }
+
+    // If selected player nation got annexed in scenario, switch to scenario default
+    if (this.nations[this.playerNationId]?.eliminated) {
+      this.playerNationId = scen.defaultFocusNation;
+    }
+
+    this.relations = {};
+    for (const [a, b, op] of scen.warmPairs) {
+      if (NATION_MAP[a] && NATION_MAP[b]) {
+        this.relations[this.relKey(a, b)] = {
+          status: 'neutral',
+          opinion: op,
+          napTimer: 0,
+          warTime: 0,
+          giftCooldown: 0,
+        };
+      }
+    }
+    for (const [a, b] of scen.initialAlliances) {
+      if (NATION_MAP[a] && NATION_MAP[b] && !this.nations[a].eliminated && !this.nations[b].eliminated) {
+        this.relations[this.relKey(a, b)] = {
+          status: 'alliance',
+          opinion: 72,
+          napTimer: 0,
+          warTime: 0,
+          giftCooldown: 0,
+        };
+      }
+    }
+    for (const [a, b] of scen.initialWars) {
+      if (NATION_MAP[a] && NATION_MAP[b] && !this.nations[a].eliminated && !this.nations[b].eliminated) {
+        this.relations[this.relKey(a, b)] = {
+          status: 'war',
+          opinion: -78,
+          napTimer: 0,
+          warTime: 0,
+          giftCooldown: 0,
+        };
+      }
+    }
+
+    this.selectedProvinceId = this.provinces[this.playerNationId]?.ownerId === this.playerNationId
+      ? this.playerNationId
+      : Object.values(this.provinces).find((p) => p.ownerId === this.playerNationId)?.id ?? this.playerNationId;
+
+    this.cacheLastBakeTs = 0;
+    this.markMapDirty();
+    this.recordTimelapseFrame(true);
+    this.pushNews(
+      `【${scen.yearLabel}・${scen.name}】${this.getNationName(this.playerNationId)}を率いて開戦！`,
+      'info'
+    );
+  }
+
+  public setScenario(scenarioId: ScenarioId): void {
+    if (!(scenarioId in SCENARIOS)) return;
+    this.scenario = scenarioId;
+    const scen = SCENARIOS[scenarioId];
+    this.sound.playClick();
+    if (this.state === 'TITLE_MENU') {
+      const targetNation =
+        scen.initialOwners[this.playerNationId] ? scen.defaultFocusNation : this.playerNationId;
+      this.playerNationId = targetNation;
+      this.initWorld(targetNation, this.difficulty, scenarioId);
+      this.focusProvince(this.playerNationId, this.getStartingZoom(this.playerNationId));
+    }
+    this.emitHud(true);
+  }
+
+  public setPlayerNation(nationId: string): void {
+    if (!NATION_MAP[nationId]) return;
+    if (this.state === 'TITLE_MENU' && this.nations[nationId]?.eliminated) {
+      // If clicking an annexed colony province in a historical scenario, select its controlling empire
+      const ownerId = this.provinces[nationId]?.ownerId;
+      if (ownerId && !this.nations[ownerId]?.eliminated) {
+        nationId = ownerId;
+      }
+    }
+    this.playerNationId = nationId;
+    this.selectedProvinceId = nationId;
+    this.sound.playClick();
+    if (this.state === 'TITLE_MENU') {
+      this.initWorld(nationId, this.difficulty, this.scenario);
+      this.focusProvince(nationId, this.getStartingZoom(nationId));
+    }
+    this.emitHud(true);
+  }
+
+  public setDifficulty(diff: Difficulty): void {
+    this.difficulty = diff;
+    this.sound.playClick();
+    if (this.state === 'TITLE_MENU') {
+      this.initWorld(this.playerNationId, diff, this.scenario);
+    }
+    this.emitHud(true);
+  }
+
+  public startGame(nationId?: string, diff?: Difficulty): void {
+    this.sound.unlock();
+    this.sound.playWarHorn();
+    const targetId = nationId ?? this.playerNationId;
+    this.refreshSaveSlots();
+    const emptySlot = this.saveSlots.findIndex((s) => s === null);
+    this.activeSaveSlot = emptySlot !== -1 ? emptySlot : null;
+    this.autoSaveTimer = 0;
+    this.initWorld(targetId, diff ?? this.difficulty, this.scenario);
+    this.state = 'PLAYING';
+    const targetProv = PROVINCE_MAP[this.playerNationId];
+    if (targetProv && Math.hypot(this.camX - targetProv.x, this.camY - targetProv.y) > 90) {
+      this.focusProvince(this.playerNationId, this.getStartingZoom(this.playerNationId));
+    }
+    this.emitHud(true);
+  }
+
+  private getStartingZoom(id: string): number {
+    if (id === '643' || id === '840' || id === '076' || id === '156') return 1.55;
+    if (id === '392') return 5.0;
+    if (id === '410') return 2.85;
+    if (id === '276' || id === '250' || id === '826' || id === '380' || id === '792' || id === '040') return 2.65;
+    return 1.85;
+  }
+
+  private refreshSaveSlots(): void {
+    const slots: Array<SaveSummary | null> = [];
+    let latest: SaveSummary | null = null;
+    for (let i = 0; i < MAX_SAVE_SLOTS; i += 1) {
+      const summary = buildSaveSummary(readSavePayload(i), i);
+      slots.push(summary);
+      if (summary && (!latest || summary.savedAt > latest.savedAt)) {
+        latest = summary;
+      }
+    }
+    this.saveSlots = slots;
+    this.saveInfo = latest;
+    this.lastSavedAt = latest?.savedAt ?? null;
+  }
+
+  public saveGame(silent = false, slot?: number): boolean {
+    if (this.state !== 'PLAYING' && this.state !== 'PAUSED') return false;
+    if (typeof window === 'undefined') return false;
+
+    const targetSlot =
+      typeof slot === 'number'
+        ? clampSaveSlot(slot)
+        : this.activeSaveSlot !== null
+        ? clampSaveSlot(this.activeSaveSlot)
+        : silent
+        ? null
+        : 0;
+    if (targetSlot === null) return false;
+
+    try {
+      const savedAt = Date.now();
+      const cleanProvinces: Record<string, ProvinceState> = {};
+      for (const [id, p] of Object.entries(this.provinces)) {
+        cleanProvinces[id] = {
+          ...p,
+          hitFlash: 0,
+          captureFlash: 0,
+        };
+      }
+      const payload: SavePayload = {
+        version: 1,
+        savedAt,
+        playerNationId: this.playerNationId,
+        difficulty: this.difficulty,
+        scenario: this.scenario,
+        speed: this.speed,
+        elapsedSeconds: this.elapsedSeconds,
+        sendRatio: this.sendRatio,
+        selectedProvinceId: this.selectedProvinceId,
+        camX: this.camX,
+        camY: this.camY,
+        zoom: this.zoom,
+        nextId: this.nextId,
+        defcon: this.defcon,
+        nukeThreat: this.nukeThreat,
+        nukesUsed: this.stats.nukesUsed,
+        activeEvent: this.activeEvent,
+        alliedPing: this.alliedPing,
+        timelapse: this.timelapseFrames.slice(-MAX_TIMELAPSE_FRAMES),
+        nations: this.nations,
+        provinces: cleanProvinces,
+        relations: this.relations,
+        squads: this.squads,
+        shells: this.shells,
+        news: this.news.slice(0, 6),
+        stats: { ...this.stats },
+      };
+
+      window.localStorage.setItem(getSaveKey(targetSlot), JSON.stringify(payload));
+      this.activeSaveSlot = targetSlot;
+      this.refreshSaveSlots();
+      this.autoSaveTimer = 0;
+
+      if (!silent) {
+        this.sound.playClick();
+        this.pushNews(`スロット ${targetSlot + 1} にセーブしました`, 'info');
+      }
+      this.emitHud(true);
+      return true;
+    } catch {
+      if (!silent) {
+        this.pushNews('セーブに失敗しました（容量不足の可能性があります）', 'war');
+        this.emitHud(true);
+      }
+      return false;
+    }
+  }
+
+  public loadGame(slot?: number): boolean {
+    this.refreshSaveSlots();
+    const targetSlot =
+      typeof slot === 'number'
+        ? clampSaveSlot(slot)
+        : this.saveInfo?.slot ?? 0;
+    const payload = readSavePayload(targetSlot);
+    if (!payload) {
+      this.refreshSaveSlots();
+      this.emitHud(true);
+      return false;
+    }
+
+    this.sound.unlock();
+    this.sound.playClick();
+
+    this.playerNationId = NATION_MAP[payload.playerNationId] ? payload.playerNationId : '392';
+    this.scenario =
+      payload.scenario && payload.scenario in SCENARIOS ? payload.scenario : 'modern';
+    this.difficulty =
+      payload.difficulty === 'easy' || payload.difficulty === 'hard'
+        ? payload.difficulty
+        : 'normal';
+    this.speed = payload.speed === 0 || payload.speed === 2 ? payload.speed : 1;
+    this.elapsedSeconds = Math.max(0, Number(payload.elapsedSeconds) || 0);
+    this.sendRatio =
+      payload.sendRatio === 0.25 ||
+      payload.sendRatio === 0.5 ||
+      payload.sendRatio === 0.75 ||
+      payload.sendRatio === 1
+        ? payload.sendRatio
+        : 0.5;
+    this.defcon =
+      payload.defcon === 1 || payload.defcon === 2 || payload.defcon === 3 || payload.defcon === 4 || payload.defcon === 5
+        ? payload.defcon
+        : 5;
+    this.nukeThreat = Number.isFinite(payload.nukeThreat) ? Math.max(0, Number(payload.nukeThreat)) : 0;
+    this.incomingNukeAlert = null;
+    this.activeEvent = payload.activeEvent ?? null;
+    this.alliedPing = payload.alliedPing ?? null;
+    this.nextEventTimer = 28 + Math.random() * 14;
+    this.speechBubbles = [];
+    this.timelapseFrames = Array.isArray(payload.timelapse) ? payload.timelapse.slice(-MAX_TIMELAPSE_FRAMES) : [];
+    this.victoryReason = null;
+    this.autoSaveTimer = 0;
+
+    // Restore nations safely with fallback defaults for any newly added country
+    this.nations = {};
+    for (const n of NATIONS) {
+      const saved = payload.nations[n.id];
+      this.nations[n.id] = saved
+        ? {
+            id: n.id,
+            gold: Number.isFinite(saved.gold) ? saved.gold : 95,
+            food: Number.isFinite(saved.food) ? saved.food : 80,
+            tech: {
+              attackLv: Math.max(1, Math.min(5, Math.floor(saved.tech?.attackLv || 1))),
+              defenseLv: Math.max(1, Math.min(5, Math.floor(saved.tech?.defenseLv || 1))),
+              speedLv: Math.max(1, Math.min(5, Math.floor(saved.tech?.speedLv || 1))),
+            },
+            eliminated: Boolean(saved.eliminated),
+            aiTimer: Number.isFinite(saved.aiTimer) ? saved.aiTimer : 3,
+          }
+        : {
+            id: n.id,
+            gold: 95,
+            food: 80,
+            tech: { attackLv: 1, defenseLv: 1, speedLv: 1 },
+            eliminated: false,
+            aiTimer: 3 + Math.random() * 5,
+          };
+    }
+
+    // Restore provinces safely with fallback for any missing id
+    this.provinces = {};
+    for (const p of PROVINCES) {
+      const saved = payload.provinces[p.id];
+      const validOwner =
+        saved && typeof saved.ownerId === 'string' && NATION_MAP[saved.ownerId]
+          ? saved.ownerId
+          : p.startingOwner;
+      this.provinces[p.id] = saved
+        ? {
+            id: p.id,
+            ownerId: validOwner,
+            troops: Number.isFinite(saved.troops) ? Math.max(0, saved.troops) : 10,
+            economyLv: Math.max(1, Math.min(5, Math.floor(saved.economyLv || 1))),
+            agriLv: Math.max(1, Math.min(5, Math.floor(saved.agriLv || 1))),
+            factoryLv: Math.max(1, Math.min(5, Math.floor(saved.factoryLv || 1))),
+            fortLv: Math.max(0, Math.min(4, Math.floor(saved.fortLv || 0))),
+            morale: Number.isFinite(saved.morale) ? Math.max(20, Math.min(100, saved.morale)) : 75,
+            isCapital: Boolean(saved.isCapital),
+            hitFlash: 0,
+            moodTimer: 0,
+            lastMood: 'calm',
+            captureFlash: 0,
+          }
+        : {
+            id: p.id,
+            ownerId: p.startingOwner,
+            troops: 10,
+            economyLv: 1,
+            agriLv: 1,
+            factoryLv: 1,
+            fortLv: 0,
+            morale: 74,
+            isCapital: true,
+            hitFlash: 0,
+            moodTimer: 0,
+            lastMood: 'calm',
+            captureFlash: 0,
+          };
+    }
+
+    // Restore relations
+    this.relations = {};
+    for (const [key, rel] of Object.entries(payload.relations)) {
+      if (!rel) continue;
+      this.relations[key] = {
+        status:
+          rel.status === 'war' || rel.status === 'nap' || rel.status === 'alliance'
+            ? rel.status
+            : 'neutral',
+        opinion: Number.isFinite(rel.opinion) ? Math.max(-100, Math.min(100, rel.opinion)) : 0,
+        napTimer: Number.isFinite(rel.napTimer) ? Math.max(0, rel.napTimer) : 0,
+        warTime: Number.isFinite(rel.warTime) ? Math.max(0, rel.warTime) : 0,
+        giftCooldown: Number.isFinite(rel.giftCooldown) ? Math.max(0, rel.giftCooldown) : 0,
+      };
+    }
+
+    this.squads = Array.isArray(payload.squads)
+      ? payload.squads.filter((s) => s && PROVINCE_MAP[s.fromId] && PROVINCE_MAP[s.toId] && NATION_MAP[s.ownerId])
+      : [];
+    this.shells = Array.isArray(payload.shells)
+      ? payload.shells.filter((s) => s && PROVINCE_MAP[s.targetProvinceId] && NATION_MAP[s.ownerId])
+      : [];
+    this.particles = [];
+    this.labels = [];
+    this.news = Array.isArray(payload.news) ? payload.news.slice(0, 6) : [];
+    this.nextId = Number.isFinite(payload.nextId) && payload.nextId > 0 ? payload.nextId : 100;
+
+    const currentBest = loadBestWin();
+    const savedBest = payload.stats?.bestWinSeconds ?? null;
+    this.stats = {
+      captures: Number(payload.stats?.captures) || 0,
+      enemiesDefeated: Number(payload.stats?.enemiesDefeated) || 0,
+      alliancesFormed: Number(payload.stats?.alliancesFormed) || 0,
+      nukesUsed: Number(payload.stats?.nukesUsed ?? payload.nukesUsed) || 0,
+      bestWinSeconds:
+        currentBest !== null && savedBest !== null
+          ? Math.min(currentBest, savedBest)
+          : currentBest ?? savedBest,
+    };
+    if (this.timelapseFrames.length === 0) {
+      this.recordTimelapseFrame(true);
+    }
+
+    this.selectedProvinceId =
+      payload.selectedProvinceId && PROVINCE_MAP[payload.selectedProvinceId]
+        ? payload.selectedProvinceId
+        : this.playerNationId;
+
+    this.targetZoom = Math.max(1, Math.min(14, Number(payload.zoom) || this.getStartingZoom(this.playerNationId)));
+    this.targetCamX = Number.isFinite(payload.camX) ? payload.camX : PROVINCE_MAP[this.playerNationId]?.x ?? MAP_WIDTH / 2;
+    this.targetCamY = Number.isFinite(payload.camY) ? payload.camY : PROVINCE_MAP[this.playerNationId]?.y ?? MAP_HEIGHT / 2;
+    this.clampCamera();
+    this.camX = this.targetCamX;
+    this.camY = this.targetCamY;
+    this.zoom = this.targetZoom;
+
+    this.state = this.speed === 0 ? 'PAUSED' : 'PLAYING';
+    this.activeSaveSlot = targetSlot;
+    this.refreshSaveSlots();
+    this.cacheLastBakeTs = 0;
+    this.markMapDirty();
+    this.pushNews(`スロット ${targetSlot + 1} を読み込みました`, 'info');
+    this.emitHud(true);
+    return true;
+  }
+
+  public deleteSave(slot?: number): void {
+    const targetSlot =
+      typeof slot === 'number'
+        ? clampSaveSlot(slot)
+        : this.saveInfo?.slot ?? 0;
+    if (typeof window !== 'undefined') {
+      try {
+        window.localStorage.removeItem(getSaveKey(targetSlot));
+      } catch {
+        // ignore storage errors
+      }
+    }
+    if (this.activeSaveSlot === targetSlot) {
+      this.activeSaveSlot = null;
+    }
+    this.refreshSaveSlots();
+    this.sound.playClick();
+    this.emitHud(true);
+  }
+
+  public returnToTitle(): void {
+    if (this.state === 'PLAYING' || this.state === 'PAUSED') {
+      this.saveGame(true);
+    }
+    this.sound.playClick();
+    this.state = 'TITLE_MENU';
+    this.initWorld(this.playerNationId, this.difficulty);
+    this.focusProvince(this.playerNationId, this.getStartingZoom(this.playerNationId));
+    this.emitHud(true);
+  }
+
+  public setSpeed(speed: 0 | 1 | 2): void {
+    if (this.state !== 'PLAYING' && this.state !== 'PAUSED') return;
+    this.speed = speed;
+    this.state = speed === 0 ? 'PAUSED' : 'PLAYING';
+    this.sound.playClick();
+    this.emitHud(true);
+  }
+
+  public togglePause(): void {
+    if (this.state === 'PLAYING') {
+      this.state = 'PAUSED';
+      this.speed = 0;
+      this.sound.playClick();
+      this.emitHud(true);
+    } else if (this.state === 'PAUSED') {
+      this.state = 'PLAYING';
+      this.speed = 1;
+      this.sound.playClick();
+      this.emitHud(true);
+    }
+  }
+
+  public toggleMute(): void {
+    this.sound.toggleMute();
+    this.emitHud(true);
+  }
+
+  public setSendRatio(ratio: 0.25 | 0.5 | 0.75 | 1): void {
+    this.sendRatio = ratio;
+    this.sound.playClick();
+    this.emitHud(true);
+  }
+
+  public selectProvinceById(id: string, focus = false): void {
+    if (!this.provinces[id]) return;
+    this.selectedProvinceId = id;
+    if (focus) this.focusProvince(id);
+    this.sound.playClick();
+    this.emitHud(true);
+  }
+
+  public selectNation(nationId: string, focus = true): void {
+    const owned = Object.values(this.provinces).find((p) => p.ownerId === nationId);
+    if (!owned) return;
+    this.selectedProvinceId = owned.id;
+    if (focus) this.focusProvince(owned.id);
+    this.sound.playClick();
+    this.emitHud(true);
+  }
+
+  // Pixel-perfect hit testing against cached Path2D + exact visible Country Ball circles
+  private findProvinceAt(mapX: number, mapY: number): string | null {
+    const { scale } = this.getCanvasTransform();
+    const screenScale = Math.max(0.1, scale / this.dpr);
+    // Check Country Balls first so small islands/nations are easy to click (closest ball wins)
+    let bestBallId: string | null = null;
+    let bestDistSq = Infinity;
+    for (const p of PROVINCES) {
+      if (!this.shouldShowBall(p)) continue;
+      const pState = this.provinces[p.id];
+      const r = this.getBallRadius(
+        p.id,
+        this.selectedProvinceId === p.id,
+        pState?.ownerId === this.playerNationId
+      );
+      const hitR = (r + 2) / screenScale;
+      const dx = mapX - p.x;
+      const dy = mapY - p.y;
+      const dSq = dx * dx + dy * dy;
+      if (dSq <= hitR * hitR && dSq < bestDistSq) {
+        bestDistSq = dSq;
+        bestBallId = p.id;
+      }
+    }
+    if (bestBallId) return bestBallId;
+    // Check exact land polygon shapes (small area first so enclaves like Lesotho win)
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    let hit: string | null = null;
+    let bestArea = Infinity;
+    for (const p of PROVINCES) {
+      const [minX, minY, maxX, maxY] = p.bbox;
+      if (mapX < minX || mapX > maxX || mapY < minY || mapY > maxY) continue;
+      const path = this.provPaths.get(p.id);
+      if (path && ctx.isPointInPath(path, mapX, mapY) && p.area < bestArea) {
+        hit = p.id;
+        bestArea = p.area;
+      }
+    }
+    ctx.restore();
+    return hit;
+  }
+
+  public handleWheel(clientX: number, clientY: number, deltaY: number): void {
+    const before = this.clientToMap(clientX, clientY);
+    const factor = deltaY < 0 ? 1.22 : 1 / 1.22;
+    this.targetZoom = Math.max(1, Math.min(14, this.targetZoom * factor));
+
+    // Anchor zoom smoothly toward pointer location
+    const rect = this.canvas.getBoundingClientRect();
+    const dprX = this.canvas.width / Math.max(1, rect.width);
+    const dprY = this.canvas.height / Math.max(1, rect.height);
+    const px = (clientX - rect.left) * dprX;
+    const py = (clientY - rect.top) * dprY;
+    const fitScale = Math.min(this.canvas.width / MAP_WIDTH, this.canvas.height / MAP_HEIGHT);
+    const nextScale = fitScale * this.targetZoom;
+
+    this.targetCamX = before.x - (px - this.canvas.width / 2) / nextScale;
+    this.targetCamY = before.y - (py - this.canvas.height / 2) / nextScale;
+    this.clampCamera();
+    this.emitHud(true);
+  }
+
+  public handlePointerMove(clientX: number, clientY: number): void {
+    const pt = this.clientToMap(clientX, clientY);
+    this.pointerMapX = pt.x;
+    this.pointerMapY = pt.y;
+
+    if (this.isPanning) {
+      const dx = clientX - this.panStartScreenX;
+      const dy = clientY - this.panStartScreenY;
+      if (Math.hypot(dx, dy) > 4) this.panMoved = true;
+      const { scale } = this.getCanvasTransform();
+      const cssScale = scale / this.dpr;
+      this.targetCamX = this.panStartCamX - dx / cssScale;
+      this.targetCamY = this.panStartCamY - dy / cssScale;
+      this.clampCamera();
+      // Lock camera 1:1 to pointer while dragging (eliminates rubbery lag)
+      this.camX = this.targetCamX;
+      this.camY = this.targetCamY;
+      return;
+    }
+
+    const now = performance.now();
+    if (
+      Math.hypot(clientX - this.lastHoverX, clientY - this.lastHoverY) < 3 &&
+      now - this.lastHoverTestTs < 32
+    ) {
+      return;
+    }
+    this.lastHoverX = clientX;
+    this.lastHoverY = clientY;
+    this.lastHoverTestTs = now;
+    this.hoveredProvinceId = this.findProvinceAt(pt.x, pt.y);
+  }
+
+  public handlePointerDown(clientX: number, clientY: number): void {
+    const pt = this.clientToMap(clientX, clientY);
+    this.pointerMapX = pt.x;
+    this.pointerMapY = pt.y;
+    const hitId = this.findProvinceAt(pt.x, pt.y);
+
+    if (
+      (this.state === 'PLAYING' || this.state === 'PAUSED') &&
+      hitId &&
+      this.provinces[hitId].ownerId === this.playerNationId &&
+      this.provinces[hitId].troops >= 2
+    ) {
+      this.dragFromId = hitId;
+      this.isPanning = false;
+      return;
+    }
+
+    this.isPanning = true;
+    this.panMoved = false;
+    this.panStartScreenX = clientX;
+    this.panStartScreenY = clientY;
+    this.panStartCamX = this.targetCamX;
+    this.panStartCamY = this.targetCamY;
+  }
+
+  public handlePointerUp(clientX: number, clientY: number): void {
+    const pt = this.clientToMap(clientX, clientY);
+    const hitId = this.findProvinceAt(pt.x, pt.y);
+    const dragSrc = this.dragFromId;
+    const wasPan = this.isPanning && this.panMoved;
+    this.dragFromId = null;
+    this.isPanning = false;
+
+    if (this.state !== 'PLAYING' && this.state !== 'PAUSED') {
+      if (!wasPan && hitId && this.state === 'TITLE_MENU') {
+        this.setPlayerNation(hitId);
+      }
+      return;
+    }
+
+    if (wasPan) return;
+    if (!hitId) return;
+
+    if (dragSrc && dragSrc !== hitId) {
+      const srcDef = PROVINCE_MAP[dragSrc];
+      if (srcDef.neighbors.includes(hitId)) {
+        const sent = this.trySendSquad(dragSrc, hitId, this.sendRatio);
+        if (sent) {
+          this.selectedProvinceId = hitId;
+          this.emitHud(true);
+          return;
+        }
+      }
+    }
+
+    this.selectedProvinceId = hitId;
+    this.sound.playClick();
+    this.emitHud(true);
+  }
+
+  public launchAttackAtSelected(): void {
+    if (this.state !== 'PLAYING' && this.state !== 'PAUSED') return;
+    if (!this.selectedProvinceId) return;
+    const targetId = this.selectedProvinceId;
+    const targetDef = PROVINCE_MAP[targetId];
+    const targetProv = this.provinces[targetId];
+
+    let bestSrc: string | null = null;
+    let bestTroops = 1;
+    for (const nbId of targetDef.neighbors) {
+      const nb = this.provinces[nbId];
+      if (nb.ownerId === this.playerNationId && nb.troops > bestTroops) {
+        bestTroops = nb.troops;
+        bestSrc = nbId;
+      }
+    }
+
+    if (!bestSrc) {
+      this.pushNews(`${targetDef.name}に隣接する自国領がありません`, 'info');
+      this.emitHud(true);
+      return;
+    }
+
+    if (targetProv.ownerId !== this.playerNationId) {
+      const rel = this.getRelation(this.playerNationId, targetProv.ownerId);
+      if (rel.status === 'nap' || rel.status === 'alliance') {
+        this.pushNews(`${NATION_MAP[targetProv.ownerId].name}とは条約中です`, 'info');
+        this.emitHud(true);
+        return;
+      }
+    }
+
+    this.trySendSquad(bestSrc, targetId, this.sendRatio);
+    this.emitHud(true);
+  }
+
+  public trySendSquad(fromId: string, toId: string, ratio: number): boolean {
+    const src = this.provinces[fromId];
+    const dst = this.provinces[toId];
+    if (!src || !dst) return false;
+    if (src.troops < 2) return false;
+
+    const ownerId = src.ownerId;
+    const isFriendly = dst.ownerId === ownerId;
+    if (!isFriendly) {
+      const rel = this.getRelation(ownerId, dst.ownerId);
+      if (rel.status === 'nap' || rel.status === 'alliance') return false;
+      if (rel.status !== 'war') {
+        rel.status = 'war';
+        rel.opinion = Math.max(-100, rel.opinion - 40);
+        rel.warTime = 0;
+        if (ownerId === this.playerNationId || dst.ownerId === this.playerNationId) {
+          this.markMapDirty();
+          this.sound.playWarHorn();
+          this.spawnBubble(fromId, pickLine(BUBBLE_LINES.warDeclare), { icon: 'anger', tone: 'war' });
+          this.spawnBubble(toId, pickLine(BUBBLE_LINES.warReceive), { icon: 'sweat', tone: 'panic' });
+          this.pushNews(
+            `${this.getNationName(ownerId)}が${this.getNationName(dst.ownerId)}に宣戦布告！`,
+            'war'
+          );
+        }
+      }
+    }
+
+    const count = Math.max(1, Math.min(Math.floor(src.troops) - 1, Math.floor(src.troops * ratio)));
+    if (count < 1) return false;
+    src.troops -= count;
+
+    const srcDef = PROVINCE_MAP[fromId];
+    const dstDef = PROVINCE_MAP[toId];
+    const dist = Math.hypot(dstDef.x - srcDef.x, dstDef.y - srcDef.y);
+    const speedTech = this.nations[ownerId].tech.speedLv;
+    const ownerTrait = getNationTrait(ownerId);
+    const eventSpeedMult = this.activeEvent?.speedMult ?? 1;
+    const pxPerSec = (90 + speedTech * 18) * (ownerTrait.speedMult ?? 1) * eventSpeedMult;
+
+    this.squads.push({
+      id: this.nextId++,
+      ownerId,
+      fromId,
+      toId,
+      troops: count,
+      progress: 0,
+      speed: pxPerSec / Math.max(48, dist),
+      startX: srcDef.x,
+      startY: srcDef.y,
+      endX: dstDef.x,
+      endY: dstDef.y,
+      isReinforce: isFriendly,
+    });
+
+    if (ownerId === this.playerNationId) {
+      this.sound.playMarch();
+    }
+    return true;
+  }
+
+  // === DOMESTIC ACTIONS ===
+  public upgradeEconomy(): void {
+    const p = this.selectedProvinceId ? this.provinces[this.selectedProvinceId] : null;
+    const n = this.nations[this.playerNationId];
+    if (!p || p.ownerId !== this.playerNationId || p.economyLv >= 5) return;
+    const cost = COSTS.economy(p.economyLv);
+    if (n.gold < cost) return;
+    n.gold -= cost;
+    p.economyLv += 1;
+    p.moodTimer = 1.6;
+    p.lastMood = 'happy';
+    this.sound.playCoin();
+    this.spawnLabel(PROVINCE_MAP[p.id].x, PROVINCE_MAP[p.id].y - 18, `経済Lv.${p.economyLv}`, '#15803D');
+    this.spawnBurst(PROVINCE_MAP[p.id].x, PROVINCE_MAP[p.id].y, '#FACC15', 7, 'coin');
+    this.emitHud(true);
+  }
+
+  public upgradeAgri(): void {
+    const p = this.selectedProvinceId ? this.provinces[this.selectedProvinceId] : null;
+    const n = this.nations[this.playerNationId];
+    if (!p || p.ownerId !== this.playerNationId || p.agriLv >= 5) return;
+    const cost = COSTS.agri(p.agriLv);
+    if (n.gold < cost) return;
+    n.gold -= cost;
+    p.agriLv += 1;
+    p.morale = Math.min(100, p.morale + 4);
+    this.sound.playCoin();
+    this.spawnLabel(PROVINCE_MAP[p.id].x, PROVINCE_MAP[p.id].y - 18, `農業Lv.${p.agriLv}`, '#15803D');
+    this.emitHud(true);
+  }
+
+  public upgradeFactory(): void {
+    const p = this.selectedProvinceId ? this.provinces[this.selectedProvinceId] : null;
+    const n = this.nations[this.playerNationId];
+    if (!p || p.ownerId !== this.playerNationId || p.factoryLv >= 5) return;
+    const cost = COSTS.factory(p.factoryLv);
+    if (n.gold < cost) return;
+    n.gold -= cost;
+    p.factoryLv += 1;
+    this.sound.playCoin();
+    this.spawnLabel(PROVINCE_MAP[p.id].x, PROVINCE_MAP[p.id].y - 18, `工場Lv.${p.factoryLv}`, '#0369A1');
+    this.emitHud(true);
+  }
+
+  public holdFestival(): void {
+    const p = this.selectedProvinceId ? this.provinces[this.selectedProvinceId] : null;
+    const n = this.nations[this.playerNationId];
+    if (!p || p.ownerId !== this.playerNationId || p.morale >= 100) return;
+    if (n.gold < COSTS.festival) return;
+    n.gold -= COSTS.festival;
+    p.morale = Math.min(100, p.morale + 22);
+    p.moodTimer = 2.4;
+    p.lastMood = 'happy';
+    this.sound.playAlliance();
+    this.spawnLabel(PROVINCE_MAP[p.id].x, PROVINCE_MAP[p.id].y - 18, `治安+22%`, '#B45309');
+    this.emitHud(true);
+  }
+
+  public moveCapital(): void {
+    const p = this.selectedProvinceId ? this.provinces[this.selectedProvinceId] : null;
+    const n = this.nations[this.playerNationId];
+    if (!p || p.ownerId !== this.playerNationId || p.isCapital) return;
+    if (n.gold < COSTS.moveCapital) return;
+    n.gold -= COSTS.moveCapital;
+    for (const prov of Object.values(this.provinces)) {
+      if (prov.ownerId === this.playerNationId) prov.isCapital = false;
+    }
+    p.isCapital = true;
+    p.morale = Math.min(100, p.morale + 12);
+    p.moodTimer = 2.6;
+    p.lastMood = 'happy';
+    this.sound.playAlliance();
+    this.spawnBurst(PROVINCE_MAP[p.id].x, PROVINCE_MAP[p.id].y, '#FACC15', 14, 'spark');
+    this.spawnBubble(p.id, pickLine(BUBBLE_LINES.capitalMoved), { icon: 'crown', tone: 'gold' });
+    this.pushNews(`${PROVINCE_MAP[p.id].name}に遷都しました！防衛力と士気が上昇`, 'peace');
+    this.unlockAchievement('capital_move');
+    this.emitHud(true);
+  }
+
+  // === MILITARY ACTIONS ===
+  public recruitTroops(): void {
+    const p = this.selectedProvinceId ? this.provinces[this.selectedProvinceId] : null;
+    const n = this.nations[this.playerNationId];
+    if (!p || p.ownerId !== this.playerNationId) return;
+    if (n.gold < COSTS.recruit || n.food < COSTS.recruitFood) return;
+    const trait = getNationTrait(p.ownerId);
+    const cap = Math.round((26 + p.agriLv * 18) * (trait.capMult ?? 1));
+    if (p.troops >= cap) return;
+    n.gold -= COSTS.recruit;
+    n.food -= COSTS.recruitFood;
+    const gain = Math.min(12, Math.max(1, Math.ceil(cap - p.troops)));
+    p.troops += gain;
+    this.sound.playMarch();
+    this.spawnLabel(PROVINCE_MAP[p.id].x, PROVINCE_MAP[p.id].y - 18, `+${gain}兵`, '#1D4ED8');
+    this.emitHud(true);
+  }
+
+  public upgradeFort(): void {
+    const p = this.selectedProvinceId ? this.provinces[this.selectedProvinceId] : null;
+    const n = this.nations[this.playerNationId];
+    if (!p || p.ownerId !== this.playerNationId || p.fortLv >= 4) return;
+    const cost = COSTS.fort(p.fortLv);
+    if (n.gold < cost) return;
+    n.gold -= cost;
+    p.fortLv += 1;
+    this.sound.playClick();
+    this.spawnLabel(PROVINCE_MAP[p.id].x, PROVINCE_MAP[p.id].y - 18, `要塞Lv.${p.fortLv}`, '#475569');
+    this.emitHud(true);
+  }
+
+  public upgradeTech(kind: 'attack' | 'defense' | 'speed'): void {
+    const n = this.nations[this.playerNationId];
+    if (kind === 'attack') {
+      if (n.tech.attackLv >= 5) return;
+      const cost = COSTS.techAttack(n.tech.attackLv);
+      if (n.gold < cost) return;
+      n.gold -= cost;
+      n.tech.attackLv += 1;
+      this.pushNews(`国家技術：攻撃力 Lv.${n.tech.attackLv}`, 'info');
+    } else if (kind === 'defense') {
+      if (n.tech.defenseLv >= 5) return;
+      const cost = COSTS.techDefense(n.tech.defenseLv);
+      if (n.gold < cost) return;
+      n.gold -= cost;
+      n.tech.defenseLv += 1;
+      this.pushNews(`国家技術：防衛術 Lv.${n.tech.defenseLv}`, 'info');
+    } else {
+      if (n.tech.speedLv >= 5) return;
+      const cost = COSTS.techSpeed(n.tech.speedLv);
+      if (n.gold < cost) return;
+      n.gold -= cost;
+      n.tech.speedLv += 1;
+      this.pushNews(`国家技術：機動力 Lv.${n.tech.speedLv}`, 'info');
+    }
+    this.sound.playCoin();
+    this.emitHud(true);
+  }
+
+  public fireArtillery(): void {
+    const p = this.selectedProvinceId ? this.provinces[this.selectedProvinceId] : null;
+    const n = this.nations[this.playerNationId];
+    if (!p || p.ownerId === this.playerNationId) return;
+    if (n.gold < COSTS.artillery) return;
+
+    const rel = this.getRelation(this.playerNationId, p.ownerId);
+    if (rel.status === 'alliance' || rel.status === 'nap') {
+      this.pushNews('同盟・不可侵国への砲撃はできません', 'info');
+      this.emitHud(true);
+      return;
+    }
+
+    const targetDef = PROVINCE_MAP[p.id];
+    let originDef = PROVINCE_MAP[this.playerNationId];
+    let bestDist = Infinity;
+    for (const prov of Object.values(this.provinces)) {
+      if (prov.ownerId !== this.playerNationId) continue;
+      const d = PROVINCE_MAP[prov.id];
+      const dist = Math.hypot(d.x - targetDef.x, d.y - targetDef.y);
+      if (dist < bestDist) {
+        bestDist = dist;
+        originDef = d;
+      }
+    }
+
+    n.gold -= COSTS.artillery;
+    if (rel.status !== 'war') {
+      rel.status = 'war';
+      rel.opinion = Math.max(-100, rel.opinion - 35);
+      this.markMapDirty();
+      this.pushNews(`${NATION_MAP[p.ownerId].name}へ先制砲撃！交戦開始`, 'war');
+      this.sound.playWarHorn();
+    }
+
+    this.shells.push({
+      id: this.nextId++,
+      ownerId: this.playerNationId,
+      startX: originDef.x,
+      startY: originDef.y,
+      endX: targetDef.x,
+      endY: targetDef.y,
+      targetProvinceId: p.id,
+      progress: 0,
+      duration: 0.7,
+      damage: 10 + n.tech.attackLv * 2,
+    });
+    this.sound.playBoom(0.8);
+    this.emitHud(true);
+  }
+
+  public fireNuke(): void {
+    const p = this.selectedProvinceId ? this.provinces[this.selectedProvinceId] : null;
+    const n = this.nations[this.playerNationId];
+    if (!p || p.ownerId === this.playerNationId) return;
+    const nukeCost = this.getNukeCost(this.playerNationId);
+    if (n.gold < nukeCost) return;
+
+    const targetDef = PROVINCE_MAP[p.id];
+    let originDef = PROVINCE_MAP[this.playerNationId];
+    let bestDist = Infinity;
+    for (const prov of Object.values(this.provinces)) {
+      if (prov.ownerId !== this.playerNationId) continue;
+      const d = PROVINCE_MAP[prov.id];
+      const dist = Math.hypot(d.x - targetDef.x, d.y - targetDef.y);
+      if (dist < bestDist) {
+        bestDist = dist;
+        originDef = d;
+      }
+    }
+
+    n.gold -= nukeCost;
+    this.stats.nukesUsed += 1;
+    const targetOwnerId = p.ownerId;
+    const rel = this.getRelation(this.playerNationId, targetOwnerId);
+    if (rel.status !== 'war') {
+      rel.status = 'war';
+      rel.napTimer = 0;
+      rel.warTime = 0;
+      rel.opinion = -100;
+      this.markMapDirty();
+      this.sound.playWarHorn();
+    } else {
+      rel.opinion = -100;
+    }
+
+    // DEFCON & international outrage
+    this.nukeThreat += 35;
+    this.defcon = Math.max(1, this.defcon - 1) as 1 | 2 | 3 | 4 | 5;
+    for (const other of NATIONS) {
+      if (other.id === this.playerNationId || this.nations[other.id]?.eliminated) continue;
+      const oRel = this.getRelation(this.playerNationId, other.id);
+      oRel.opinion = Math.max(-100, oRel.opinion - (oRel.status === 'alliance' ? 18 : 24));
+    }
+
+    this.shells.push({
+      id: this.nextId++,
+      ownerId: this.playerNationId,
+      startX: originDef.x,
+      startY: originDef.y,
+      endX: targetDef.x,
+      endY: targetDef.y,
+      targetProvinceId: p.id,
+      progress: 0,
+      duration: 1.45,
+      damage: 9999,
+      kind: 'nuke',
+    });
+
+    const scen = SCENARIOS[this.scenario];
+    this.spawnBubble(originDef.id, pickLine(BUBBLE_LINES.nukeLaunch), { icon: 'fire', tone: 'war', duration: 3.6 });
+    this.pushNews(`${this.getNationName(targetOwnerId)}に向けて${scen.nukeLabel}を発射！（DEFCON ${this.defcon}）`, 'war');
+    this.sound.playSiren();
+    this.unlockAchievement('nuke_lord');
+
+    // Chance of coalition reaction when threat gets severe
+    if (this.nukeThreat >= 70) {
+      for (const other of NATIONS) {
+        if (other.id === this.playerNationId || this.nations[other.id]?.eliminated) continue;
+        const oRel = this.getRelation(this.playerNationId, other.id);
+        if (oRel.status === 'neutral' && oRel.opinion <= -35 && Math.random() < 0.35) {
+          oRel.status = 'war';
+          oRel.warTime = 0;
+          this.markMapDirty();
+          this.pushNews(`${this.getNationName(other.id)}が国際制裁として参戦！`, 'war');
+        }
+      }
+    }
+
+    // Nuclear deterrence retaliation from surviving nuclear superpowers!
+    this.triggerNuclearRetaliation(targetOwnerId);
+    this.emitHud(true);
+  }
+
+  private triggerNuclearRetaliation(victimNationId: string): void {
+    const victimAlive = !this.nations[victimNationId]?.eliminated;
+    const victimTrait = getNationTrait(victimNationId);
+    const retaliatorId =
+      victimAlive && victimTrait.hasNukeRetaliation && victimNationId !== this.playerNationId
+        ? victimNationId
+        : this.defcon <= 2
+        ? Object.keys(this.nations).find(
+            (id) =>
+              id !== this.playerNationId &&
+              !this.nations[id].eliminated &&
+              getNationTrait(id).hasNukeRetaliation &&
+              this.getRelation(this.playerNationId, id).status === 'war' &&
+              Math.random() < 0.45
+          ) ?? null
+        : null;
+
+    if (!retaliatorId) return;
+
+    const playerProvs = Object.values(this.provinces).filter((pr) => pr.ownerId === this.playerNationId);
+    if (playerProvs.length === 0) return;
+    // Pick a frontier or high-troop province (avoid wiping out capital if player only has 2+ lands)
+    const nonCap = playerProvs.filter((pr) => !pr.isCapital);
+    const pool = nonCap.length > 0 ? nonCap : playerProvs;
+    pool.sort((a, b) => b.troops - a.troops);
+    const targetProv = pool[0];
+    const targetDef = PROVINCE_MAP[targetProv.id];
+    const originProv =
+      Object.values(this.provinces).find((pr) => pr.ownerId === retaliatorId && pr.isCapital) ??
+      Object.values(this.provinces).find((pr) => pr.ownerId === retaliatorId);
+    if (!originProv) return;
+    const originDef = PROVINCE_MAP[originProv.id];
+
+    this.shells.push({
+      id: this.nextId++,
+      ownerId: retaliatorId,
+      startX: originDef.x,
+      startY: originDef.y,
+      endX: targetDef.x,
+      endY: targetDef.y,
+      targetProvinceId: targetProv.id,
+      progress: 0,
+      duration: 2.35,
+      damage: 9999,
+      kind: 'nuke',
+    });
+
+    this.incomingNukeAlert = `警告：${this.getNationName(retaliatorId)}が${targetDef.name}へ報復発射！`;
+    this.spawnBubble(originProv.id, pickLine(BUBBLE_LINES.nukeRetaliate), { icon: 'skull', tone: 'war', duration: 4.0 });
+    this.pushNews(this.incomingNukeAlert, 'war');
+    this.sound.playSiren();
+  }
+
+  // === DIPLOMACY ACTIONS ===
+  public sendGift(targetNationId: string): void {
+    const n = this.nations[this.playerNationId];
+    const rel = this.getRelation(this.playerNationId, targetNationId);
+    if (n.gold < COSTS.gift || rel.giftCooldown > 0) return;
+    n.gold -= COSTS.gift;
+    rel.opinion = Math.min(100, rel.opinion + 26);
+    rel.giftCooldown = 8;
+    this.sound.playCoin();
+    this.pushNews(`${NATION_MAP[targetNationId].name}へ親善資金を送付（友好度 +26）`, 'peace');
+    this.emitHud(true);
+  }
+
+  public signNap(targetNationId: string): void {
+    const n = this.nations[this.playerNationId];
+    const rel = this.getRelation(this.playerNationId, targetNationId);
+    if (rel.status !== 'neutral' || n.gold < COSTS.nap || rel.opinion < -10) return;
+    n.gold -= COSTS.nap;
+    rel.status = 'nap';
+    rel.napTimer = 70;
+    rel.opinion = Math.min(100, rel.opinion + 16);
+    this.sound.playAlliance();
+    this.pushNews(`${NATION_MAP[targetNationId].name}と不可侵条約を締結`, 'peace');
+    this.emitHud(true);
+  }
+
+  public formAlliance(targetNationId: string): void {
+    const rel = this.getRelation(this.playerNationId, targetNationId);
+    if (rel.status === 'war' || rel.status === 'alliance' || rel.opinion < 45) return;
+    rel.status = 'alliance';
+    rel.napTimer = 0;
+    rel.opinion = Math.min(100, rel.opinion + 15);
+    this.stats.alliancesFormed += 1;
+    this.markMapDirty();
+    this.sound.playAlliance();
+    const allyProv = Object.values(this.provinces).find((pr) => pr.ownerId === targetNationId);
+    if (allyProv) {
+      this.spawnBubble(allyProv.id, pickLine(BUBBLE_LINES.alliance), { icon: 'heart', tone: 'peace' });
+    }
+    this.pushNews(`${this.getNationName(targetNationId)}と軍事同盟を締結！`, 'peace');
+    this.checkVictory();
+    this.emitHud(true);
+  }
+
+  public pingAlly(provinceId: string, mode: 'attack' | 'defend'): void {
+    const prov = this.provinces[provinceId];
+    if (!prov) return;
+    this.alliedPing = {
+      provinceId,
+      mode,
+      createdAt: this.elapsedSeconds,
+      expiresAt: this.elapsedSeconds + 45,
+    };
+    this.sound.playPing();
+    this.spawnBubble(
+      provinceId,
+      pickLine(mode === 'attack' ? BUBBLE_LINES.pingAttack : BUBBLE_LINES.pingDefend),
+      { icon: mode === 'attack' ? 'alert' : 'shield', tone: mode === 'attack' ? 'war' : 'peace' }
+    );
+    this.pushNews(
+      mode === 'attack'
+        ? `同盟軍へ作戦指示：${PROVINCE_MAP[provinceId].name}を攻撃目標に指定`
+        : `同盟軍へ作戦指示：${PROVINCE_MAP[provinceId].name}への防衛を要請`,
+      mode === 'attack' ? 'war' : 'peace'
+    );
+    this.unlockAchievement('commander');
+    this.emitHud(true);
+  }
+
+  public clearAlliedPing(): void {
+    this.alliedPing = null;
+    this.sound.playClick();
+    this.emitHud(true);
+  }
+
+  public callAllyAttack(targetNationId: string): void {
+    const n = this.nations[this.playerNationId];
+    const rel = this.getRelation(this.playerNationId, targetNationId);
+    if (rel.status !== 'alliance' || n.gold < COSTS.callAlly) return;
+
+    let launched = false;
+    for (const p of Object.values(this.provinces)) {
+      if (p.ownerId !== targetNationId || p.troops < 6) continue;
+      const def = PROVINCE_MAP[p.id];
+      const enemyNeighbor = def.neighbors.find((nbId) => {
+        const nb = this.provinces[nbId];
+        if (nb.ownerId === targetNationId || nb.ownerId === this.playerNationId) return false;
+        return this.getRelation(this.playerNationId, nb.ownerId).status === 'war';
+      });
+      if (enemyNeighbor) {
+        n.gold -= COSTS.callAlly;
+        this.trySendSquad(p.id, enemyNeighbor, 0.55);
+        this.pushNews(
+          `同盟国${NATION_MAP[targetNationId].name}が${PROVINCE_MAP[enemyNeighbor].name}へ出撃！`,
+          'war'
+        );
+        launched = true;
+        break;
+      }
+    }
+    if (!launched) {
+      this.pushNews(`${NATION_MAP[targetNationId].name}に隣接する交戦相手がいません`, 'info');
+    }
+    this.emitHud(true);
+  }
+
+  public declareWar(targetNationId: string): void {
+    const rel = this.getRelation(this.playerNationId, targetNationId);
+    if (rel.status === 'war') return;
+    rel.status = 'war';
+    rel.napTimer = 0;
+    rel.warTime = 0;
+    rel.opinion = Math.max(-100, rel.opinion - 48);
+    this.markMapDirty();
+    this.sound.playWarHorn();
+    this.pushNews(`${NATION_MAP[targetNationId].name}に宣戦布告！`, 'war');
+    this.emitHud(true);
+  }
+
+  public proposePeace(targetNationId: string): void {
+    const n = this.nations[this.playerNationId];
+    const rel = this.getRelation(this.playerNationId, targetNationId);
+    if (rel.status !== 'war') return;
+    const playerStr = this.getNationTroops(this.playerNationId);
+    const enemyStr = this.getNationTroops(targetNationId);
+    const free = playerStr >= enemyStr * 1.15 || rel.warTime > 25;
+    const cost = free ? 0 : COSTS.peace;
+    if (n.gold < cost) return;
+    n.gold -= cost;
+    rel.status = 'neutral';
+    rel.warTime = 0;
+    rel.opinion = Math.min(20, rel.opinion + 20);
+    this.markMapDirty();
+    this.sound.playAlliance();
+    this.pushNews(`${NATION_MAP[targetNationId].name}と和平成立`, 'peace');
+    this.emitHud(true);
+  }
+
+  public demandAnnex(targetNationId: string): void {
+    const targetProvs = Object.values(this.provinces).filter((p) => p.ownerId === targetNationId);
+    if (targetProvs.length !== 1) return;
+    if (this.getNationTroops(this.playerNationId) < this.getNationTroops(targetNationId) * 2.5) return;
+
+    const p = targetProvs[0];
+    p.ownerId = this.playerNationId;
+    p.isCapital = false;
+    p.captureFlash = 1;
+    p.morale = Math.max(55, p.morale - 15);
+    this.nations[targetNationId].eliminated = true;
+    this.stats.captures += 1;
+    this.markMapDirty();
+    this.sound.playCapture();
+    this.spawnBurst(PROVINCE_MAP[p.id].x, PROVINCE_MAP[p.id].y, '#FACC15', 14, 'spark');
+    this.pushNews(`${NATION_MAP[targetNationId].name}が無血併合を受け入れました！`, 'capture');
+    this.checkVictory();
+    this.emitHud(true);
+  }
+
+  // === SIMULATION LOOP ===
+  private stepVisualsOnly(dt: number): void {
+    if (this.shakeTime > 0) this.shakeTime = Math.max(0, this.shakeTime - dt);
+    if (this.nukeFlash > 0) this.nukeFlash = Math.max(0, this.nukeFlash - dt * 1.15);
+    if (this.achievementToastTimer > 0) {
+      this.achievementToastTimer = Math.max(0, this.achievementToastTimer - dt);
+      if (this.achievementToastTimer === 0) this.latestAchievement = null;
+    }
+    for (const p of Object.values(this.provinces)) {
+      if (p.hitFlash > 0) p.hitFlash = Math.max(0, p.hitFlash - dt * 3);
+      if (p.captureFlash > 0) p.captureFlash = Math.max(0, p.captureFlash - dt * 1.4);
+      if (p.moodTimer > 0) p.moodTimer = Math.max(0, p.moodTimer - dt);
+    }
+    this.speechBubbles.forEach((b) => {
+      b.life += dt;
+    });
+    this.speechBubbles = this.speechBubbles.filter((b) => b.life < b.maxLife);
+    this.particles.forEach((pt) => {
+      pt.life += dt;
+      pt.x += pt.vx * dt;
+      pt.y += pt.vy * dt;
+      if (pt.kind === 'ring') pt.size += dt * 45;
+    });
+    this.particles = this.particles.filter((pt) => pt.life < pt.maxLife);
+    this.labels.forEach((l) => {
+      l.life += dt;
+      l.y += l.vy * dt;
+    });
+    this.labels = this.labels.filter((l) => l.life < l.maxLife);
+  }
+
+  private triggerRandomWorldEvent(): void {
+    const tpl = WORLD_EVENTS[Math.floor(Math.random() * WORLD_EVENTS.length)];
+    this.activeEvent = instantiateWorldEvent(tpl);
+    this.sound.playEventChime();
+    this.pushNews(`【世界イベント】${tpl.title}：${tpl.desc}`, tpl.tone === 'bad' ? 'war' : 'peace');
+
+    const pNation = this.nations[this.playerNationId];
+    if (tpl.instantGold && pNation) {
+      pNation.gold += tpl.instantGold;
+    }
+    if (tpl.instantTroops) {
+      for (const p of Object.values(this.provinces)) {
+        if (p.ownerId === this.playerNationId) {
+          p.troops += tpl.instantTroops;
+        }
+      }
+    }
+    if (tpl.moraleDelta) {
+      for (const p of Object.values(this.provinces)) {
+        p.morale = Math.max(20, Math.min(100, p.morale + tpl.moraleDelta));
+      }
+    }
+    const playerProv = Object.values(this.provinces).find((pr) => pr.ownerId === this.playerNationId && pr.isCapital)
+      ?? Object.values(this.provinces).find((pr) => pr.ownerId === this.playerNationId);
+    if (playerProv) {
+      this.spawnBubble(playerProv.id, tpl.bubbleText, {
+        icon: tpl.bubbleIcon,
+        tone: tpl.tone === 'bad' ? 'panic' : tpl.tone === 'good' ? 'gold' : 'normal',
+        duration: 4.0,
+      });
+    }
+    this.emitHud(true);
+  }
+
+  private step(dt: number): void {
+    this.elapsedSeconds += dt;
+    this.autoSaveTimer += dt;
+    this.timelapseTimer += dt;
+    if (this.timelapseTimer >= 8) {
+      this.timelapseTimer = 0;
+      this.recordTimelapseFrame(false);
+    }
+    if (this.autoSaveTimer >= AUTO_SAVE_INTERVAL) {
+      this.saveGame(true);
+    }
+    this.stepVisualsOnly(dt);
+
+    // Random world events
+    if (this.activeEvent) {
+      this.activeEvent.remaining -= dt;
+      if (this.activeEvent.remaining <= 0) {
+        this.activeEvent = null;
+      }
+    }
+    this.nextEventTimer -= dt;
+    if (this.nextEventTimer <= 0) {
+      this.nextEventTimer = 38 + Math.random() * 20;
+      this.triggerRandomWorldEvent();
+    }
+
+    // Gradual DEFCON cooling
+    if (this.nukeThreat > 0) {
+      this.nukeThreat = Math.max(0, this.nukeThreat - dt * 0.45);
+      if (this.nukeThreat < 15 && this.defcon < 5 && this.shells.every((s) => s.kind !== 'nuke')) {
+        this.defcon = Math.min(5, this.defcon + 1) as 1 | 2 | 3 | 4 | 5;
+      }
+    }
+
+    // Expire allied ping
+    if (this.alliedPing && this.elapsedSeconds >= this.alliedPing.expiresAt) {
+      this.alliedPing = null;
+    }
+
+    // Track wealth achievement
+    if (this.nations[this.playerNationId]?.gold >= 10000) {
+      this.unlockAchievement('rich_empire');
+    }
+
+    for (const rel of Object.values(this.relations)) {
+      if (rel.giftCooldown > 0) rel.giftCooldown = Math.max(0, rel.giftCooldown - dt);
+      if (rel.status === 'nap') {
+        rel.napTimer -= dt;
+        if (rel.napTimer <= 0) {
+          rel.status = 'neutral';
+          rel.napTimer = 0;
+        }
+      }
+      if (rel.status === 'war') rel.warTime += dt;
+    }
+
+    const evGold = this.activeEvent?.goldMult ?? 1;
+    const evFood = this.activeEvent?.foodMult ?? 1;
+    const evRegen = this.activeEvent?.regenMult ?? 1;
+
+    for (const p of Object.values(this.provinces)) {
+      const n = this.nations[p.ownerId];
+      if (!n) continue;
+      const trait = getNationTrait(p.ownerId);
+      const moraleMult = 0.72 + (p.morale / 100) * 0.45;
+      const aiBonus =
+        p.ownerId === this.playerNationId
+          ? 1
+          : this.difficulty === 'easy'
+          ? 0.8
+          : this.difficulty === 'hard'
+          ? 1.65
+          : 1.12;
+      const capBonus = p.isCapital ? 1.18 : 1;
+
+      n.gold += (1.9 + p.economyLv * 1.7) * moraleMult * aiBonus * capBonus * (trait.goldMult ?? 1) * evGold * dt;
+      n.food += (1.6 + p.agriLv * 2.0) * moraleMult * aiBonus * (trait.foodMult ?? 1) * evFood * dt;
+
+      const foodSupply = n.food > 8 ? 1 : 0.35;
+      const cap = Math.round((26 + p.agriLv * 18) * (trait.capMult ?? 1));
+      if (p.troops < cap) {
+        p.troops = Math.min(
+          cap,
+          p.troops + (0.45 + p.factoryLv * 0.38) * foodSupply * moraleMult * aiBonus * capBonus * (trait.regenMult ?? 1) * evRegen * dt
+        );
+      }
+      n.food = Math.max(0, n.food - p.troops * 0.036 * dt);
+
+      if (n.food <= 1) p.morale = Math.max(25, p.morale - dt * 1.2);
+      else if (p.morale < 75) p.morale = Math.min(75, p.morale + dt * 0.6);
+    }
+
+    const arrived: MarchingSquad[] = [];
+    for (const sq of this.squads) {
+      sq.progress += sq.speed * dt;
+      if (sq.progress >= 1) arrived.push(sq);
+    }
+    if (arrived.length > 0) {
+      this.squads = this.squads.filter((s) => s.progress < 1);
+      for (const sq of arrived) this.resolveSquadArrival(sq);
+    }
+
+    const landed: ArtilleryShell[] = [];
+    for (const sh of this.shells) {
+      sh.progress += dt / sh.duration;
+      if (sh.progress >= 1) landed.push(sh);
+    }
+    if (landed.length > 0) {
+      this.shells = this.shells.filter((s) => s.progress < 1);
+      for (const sh of landed) this.resolveShellHit(sh);
+    }
+
+    // Staggered AI thinking across 160+ countries
+    for (const n of Object.values(this.nations)) {
+      if (n.id === this.playerNationId || n.eliminated) continue;
+      n.aiTimer -= dt;
+      if (n.aiTimer <= 0) {
+        n.aiTimer =
+          this.difficulty === 'hard'
+            ? 1.8 + Math.random() * 2.2
+            : this.difficulty === 'easy'
+            ? 6.5 + Math.random() * 4.0
+            : 3.8 + Math.random() * 3.2;
+        this.runAiTurn(n);
+      }
+    }
+  }
+
+  private resolveShellHit(sh: ArtilleryShell): void {
+    const prov = this.provinces[sh.targetProvinceId];
+    if (!prov) return;
+    const def = PROVINCE_MAP[prov.id];
+
+    if (sh.kind === 'nuke') {
+      const primaryKilled = Math.max(0, Math.round(prov.troops - 1));
+      prov.troops = 1;
+      prov.fortLv = 0;
+      prov.morale = 20;
+      prov.economyLv = Math.max(1, prov.economyLv - 1);
+      prov.agriLv = Math.max(1, prov.agriLv - 1);
+      prov.factoryLv = Math.max(1, prov.factoryLv - 1);
+      prov.hitFlash = 1;
+      prov.moodTimer = 4.5;
+      prov.lastMood = 'hurt';
+
+      let totalKilled = primaryKilled;
+
+      // Devastating blast wave splashes nearby foreign countries (never harms player lands)
+      for (const nbId of def.neighbors) {
+        const nb = this.provinces[nbId];
+        if (!nb || nb.ownerId === sh.ownerId) continue;
+        const nbDef = PROVINCE_MAP[nbId];
+        const splash = Math.max(0, Math.round(nb.troops * 0.5));
+        nb.troops = Math.max(1, nb.troops - splash);
+        nb.fortLv = Math.max(0, nb.fortLv - 1);
+        nb.morale = Math.max(20, nb.morale - 25);
+        nb.hitFlash = 0.85;
+        nb.moodTimer = 3.2;
+        nb.lastMood = 'worried';
+        totalKilled += splash;
+        if (splash > 0) {
+          this.spawnLabel(nbDef.x, nbDef.y - 16, `-${splash}`, '#F97316');
+        }
+      }
+
+      if (sh.ownerId === this.playerNationId) {
+        this.stats.enemiesDefeated += totalKilled;
+      }
+
+      this.sound.playNukeBoom();
+      this.shakeTime = Math.max(this.shakeTime, 0.72);
+      if (!this.prefersReducedMotion) {
+        this.nukeFlash = 0.92;
+      }
+
+      // Double shockwave rings + mushroom cloud burst
+      this.particles.push({
+        x: def.x,
+        y: def.y,
+        vx: 0,
+        vy: 0,
+        size: 14,
+        color: '#FEF08A',
+        life: 0,
+        maxLife: 1.05,
+        kind: 'ring',
+      });
+      this.particles.push({
+        x: def.x,
+        y: def.y,
+        vx: 0,
+        vy: 0,
+        size: 8,
+        color: '#F97316',
+        life: 0,
+        maxLife: 1.25,
+        kind: 'ring',
+      });
+      this.spawnBurst(def.x, def.y, '#FEF08A', 22, 'spark');
+      this.spawnBurst(def.x, def.y, '#F97316', 20, 'smoke');
+      this.spawnBurst(def.x, def.y, '#334155', 16, 'smoke');
+      if (sh.ownerId !== this.playerNationId) {
+        this.incomingNukeAlert = null;
+      }
+
+      this.spawnBubble(prov.id, pickLine(BUBBLE_LINES.nukeHit), { icon: 'skull', tone: 'panic', duration: 4.5 });
+      this.spawnLabel(def.x, def.y - 24, `着弾 -${totalKilled}`, '#FACC15');
+      this.pushNews(
+        `${this.getNationName(prov.ownerId)}に${SCENARIOS[this.scenario].nukeLabel}が着弾！周辺国を含め兵力 ${totalKilled} が壊滅`,
+        'war'
+      );
+      this.emitHud(true);
+      return;
+    }
+
+    const applied = Math.max(0, Math.round(Math.min(prov.troops - 1, sh.damage * (1 - prov.fortLv * 0.08))));
+    prov.troops = Math.max(1, prov.troops - applied);
+    prov.hitFlash = 1;
+    prov.morale = Math.max(20, prov.morale - 10);
+    prov.moodTimer = 2.0;
+    prov.lastMood = 'worried';
+    if (sh.ownerId === this.playerNationId) this.stats.enemiesDefeated += applied;
+
+    this.sound.playBoom(1.0);
+    this.shakeTime = Math.max(this.shakeTime, 0.16);
+    this.spawnBurst(def.x, def.y, '#F97316', 10, 'smoke');
+    this.spawnLabel(def.x, def.y - 18, `-${applied}`, '#DC2626');
+  }
+
+  private resolveSquadArrival(sq: MarchingSquad): void {
+    const dst = this.provinces[sq.toId];
+    if (!dst) return;
+    const dstDef = PROVINCE_MAP[dst.id];
+
+    if (sq.ownerId === dst.ownerId) {
+      dst.troops += sq.troops;
+      this.spawnLabel(dstDef.x, dstDef.y - 16, `+${sq.troops}`, '#15803D');
+      return;
+    }
+
+    const atkNation = this.nations[sq.ownerId];
+    const defNation = this.nations[dst.ownerId];
+    const atkTrait = getNationTrait(sq.ownerId);
+    const defTrait = getNationTrait(dst.ownerId);
+    const atkPower =
+      sq.troops * (1 + (atkNation.tech.attackLv - 1) * 0.13) * (atkTrait.attackMult ?? 1);
+    const defMult =
+      (1 + (defNation.tech.defenseLv - 1) * 0.1) *
+      (1 + dst.fortLv * 0.18) *
+      (dst.isCapital ? 1.12 : 1) *
+      (defTrait.defenseMult ?? 1) *
+      (0.8 + (dst.morale / 100) * 0.3);
+    const defPower = dst.troops * defMult;
+
+    dst.hitFlash = 1;
+    if (sq.ownerId === this.playerNationId || dst.ownerId === this.playerNationId) {
+      this.sound.playBoom(0.65);
+      this.shakeTime = Math.max(this.shakeTime, 0.1);
+      this.spawnBurst(dstDef.x, dstDef.y, '#E2E8F0', 6, 'smoke');
+    }
+
+    if (atkPower > defPower) {
+      const remaining = Math.max(
+        1,
+        Math.round((atkPower - defPower) / ((1 + (atkNation.tech.attackLv - 1) * 0.13) * (atkTrait.attackMult ?? 1)))
+      );
+      const defeated = Math.round(dst.troops);
+      const oldOwner = dst.ownerId;
+      const wasCapital = dst.isCapital;
+
+      dst.ownerId = sq.ownerId;
+      dst.troops = remaining;
+      dst.fortLv = Math.max(0, dst.fortLv - 1);
+      dst.morale = Math.max(48, dst.morale - 18);
+      dst.isCapital = false;
+      dst.captureFlash = 1;
+      dst.moodTimer = 2.0;
+      dst.lastMood = 'happy';
+      this.markMapDirty();
+
+      if (sq.ownerId === this.playerNationId) {
+        this.stats.captures += 1;
+        this.stats.enemiesDefeated += defeated;
+        this.sound.playCapture();
+        this.spawnBubble(dst.id, wasCapital ? '首都陥落！' : pickLine(BUBBLE_LINES.capture), {
+          icon: wasCapital ? 'crown' : 'star',
+          tone: 'gold',
+          duration: 3.0,
+        });
+      }
+      if (oldOwner === this.playerNationId) {
+        this.stats.enemiesDefeated += Math.round(sq.troops - remaining);
+        if (wasCapital) {
+          this.spawnBubble(dst.id, pickLine(BUBBLE_LINES.capitalLost), {
+            icon: 'sweat',
+            tone: 'panic',
+            duration: 3.6,
+          });
+        }
+      }
+
+      if (sq.ownerId === this.playerNationId || oldOwner === this.playerNationId || MAJOR_POWERS.has(oldOwner)) {
+        this.spawnBurst(dstDef.x, dstDef.y, this.getNationAccent(sq.ownerId), 9, 'spark');
+        this.particles.push({
+          x: dstDef.x,
+          y: dstDef.y,
+          vx: 0,
+          vy: 0,
+          size: 10,
+          color: this.getNationAccent(sq.ownerId),
+          life: 0,
+          maxLife: 0.55,
+          kind: 'ring',
+        });
+      }
+
+      const remainingOld = Object.values(this.provinces).filter((p) => p.ownerId === oldOwner);
+      if (remainingOld.length === 0) {
+        this.nations[oldOwner].eliminated = true;
+        if (sq.ownerId === this.playerNationId || oldOwner === this.playerNationId || MAJOR_POWERS.has(oldOwner)) {
+          this.pushNews(`${this.getNationName(oldOwner)}が滅亡（${this.getNationName(sq.ownerId)}に制圧）`, 'capture');
+        }
+      } else {
+        // Assign new capital if former capital fell
+        if (wasCapital) {
+          remainingOld.sort((a, b) => b.troops - a.troops);
+          remainingOld[0].isCapital = true;
+          if (oldOwner === this.playerNationId) {
+            this.pushNews(`首都が陥落！${PROVINCE_MAP[remainingOld[0].id].name}へ臨時遷都しました`, 'war');
+          }
+        }
+        if (sq.ownerId === this.playerNationId || oldOwner === this.playerNationId) {
+          this.pushNews(`${this.getNationName(sq.ownerId)}が${dstDef.name}を制圧！`, 'capture');
+        }
+      }
+
+      if (sq.ownerId === this.playerNationId || wasCapital) {
+        this.recordTimelapseFrame(true);
+      }
+      this.checkVictory();
+    } else {
+      const loss = Math.min(dst.troops, Math.round(atkPower / defMult));
+      dst.troops = Math.max(1, dst.troops - loss);
+      dst.moodTimer = 1.2;
+      dst.lastMood = 'angry';
+      if (sq.ownerId === this.playerNationId) this.stats.enemiesDefeated += loss;
+    }
+  }
+
+  private runAiTurn(n: NationState): void {
+    const owned = Object.values(this.provinces).filter((p) => p.ownerId === n.id);
+    if (owned.length === 0) {
+      n.eliminated = true;
+      return;
+    }
+
+    const def = NATION_MAP[n.id];
+    const targetProv = owned[Math.floor(Math.random() * owned.length)];
+    const isHard = this.difficulty === 'hard';
+    const isNormal = this.difficulty === 'normal';
+    const maxUpgradeLv = isHard ? 5 : 4;
+
+    // Domestic & factory upgrades
+    const upgradeThreshold = isHard ? 85 : 120;
+    if (n.gold > upgradeThreshold) {
+      if (def.personality === 'merchant' && targetProv.economyLv < maxUpgradeLv && n.gold >= COSTS.economy(targetProv.economyLv)) {
+        n.gold -= COSTS.economy(targetProv.economyLv);
+        targetProv.economyLv += 1;
+      } else if (def.personality === 'defensive' && targetProv.fortLv < (isHard ? 4 : 3) && n.gold >= COSTS.fort(targetProv.fortLv)) {
+        n.gold -= COSTS.fort(targetProv.fortLv);
+        targetProv.fortLv += 1;
+      } else if (targetProv.factoryLv < maxUpgradeLv && n.gold >= COSTS.factory(targetProv.factoryLv) && Math.random() < (isHard ? 0.5 : 0.3)) {
+        n.gold -= COSTS.factory(targetProv.factoryLv);
+        targetProv.factoryLv += 1;
+      } else if (targetProv.economyLv < maxUpgradeLv && n.gold >= COSTS.economy(targetProv.economyLv) && Math.random() < 0.45) {
+        n.gold -= COSTS.economy(targetProv.economyLv);
+        targetProv.economyLv += 1;
+      } else if (targetProv.agriLv < maxUpgradeLv && n.gold >= COSTS.agri(targetProv.agriLv)) {
+        n.gold -= COSTS.agri(targetProv.agriLv);
+        targetProv.agriLv += 1;
+      } else if (isHard && targetProv.fortLv < 4 && n.gold >= COSTS.fort(targetProv.fortLv)) {
+        n.gold -= COSTS.fort(targetProv.fortLv);
+        targetProv.fortLv += 1;
+      }
+    }
+
+    // Military technology research (Normal & Hard)
+    if ((isHard || isNormal) && n.gold > (isHard ? 140 : 220)) {
+      const r = Math.random();
+      if (r < 0.4 && n.tech.attackLv < (isHard ? 5 : 4)) {
+        const c = COSTS.techAttack(n.tech.attackLv);
+        if (n.gold >= c) {
+          n.gold -= c;
+          n.tech.attackLv += 1;
+        }
+      } else if (r < 0.78 && n.tech.defenseLv < (isHard ? 5 : 4)) {
+        const c = COSTS.techDefense(n.tech.defenseLv);
+        if (n.gold >= c) {
+          n.gold -= c;
+          n.tech.defenseLv += 1;
+        }
+      } else if (n.tech.speedLv < (isHard ? 5 : 3)) {
+        const c = COSTS.techSpeed(n.tech.speedLv);
+        if (n.gold >= c) {
+          n.gold -= c;
+          n.tech.speedLv += 1;
+        }
+      }
+    }
+
+    // Recruitment (full +12 on Normal/Hard, faster on Hard)
+    const recruitGold = isHard ? COSTS.recruit + 10 : 85;
+    if (n.gold >= recruitGold && n.food >= COSTS.recruitFood + 5) {
+      const cap = 26 + targetProv.agriLv * 18;
+      if (targetProv.troops < cap - 6) {
+        n.gold -= COSTS.recruit;
+        n.food -= COSTS.recruitFood;
+        targetProv.troops += isHard || isNormal ? 12 : 8;
+      }
+    }
+
+    // Military expansion (more decisive & higher squad cap on Hard)
+    const squadCap = isHard ? 72 : isNormal ? 54 : 44;
+    if (this.squads.length > squadCap) return;
+    const threshold = isHard
+      ? def.personality === 'aggressive'
+        ? 14
+        : 18
+      : def.personality === 'aggressive'
+      ? 18
+      : 24;
+
+    // Allied AI obeys player's tactical ping!
+    const playerRel = this.getRelation(n.id, this.playerNationId);
+    if (playerRel.status === 'alliance' && this.alliedPing) {
+      const targetId = this.alliedPing.provinceId;
+      const targetDef = PROVINCE_MAP[targetId];
+      const targetProv = this.provinces[targetId];
+      if (targetDef && targetProv) {
+        if (this.alliedPing.mode === 'attack' && targetProv.ownerId !== this.playerNationId && targetProv.ownerId !== n.id) {
+          const adjOwned = owned.find((p) => p.troops >= 10 && PROVINCE_MAP[p.id].neighbors.includes(targetId));
+          if (adjOwned) {
+            this.trySendSquad(adjOwned.id, targetId, 0.65);
+            return;
+          }
+        } else if (this.alliedPing.mode === 'defend' && targetProv.ownerId === n.id) {
+          const adjDonor = owned.find((p) => p.id !== targetId && p.troops >= 14 && PROVINCE_MAP[p.id].neighbors.includes(targetId));
+          if (adjDonor) {
+            this.trySendSquad(adjDonor.id, targetId, 0.55);
+            return;
+          }
+        }
+      }
+    }
+
+    for (const p of owned) {
+      if (p.troops < threshold) continue;
+      const pDef = PROVINCE_MAP[p.id];
+      const candidates = pDef.neighbors
+        .map((id) => this.provinces[id])
+        .filter((nb) => {
+          if (nb.ownerId === n.id) return false;
+          const rel = this.getRelation(n.id, nb.ownerId);
+          return rel.status !== 'nap' && rel.status !== 'alliance';
+        });
+
+      if (candidates.length === 0) continue;
+      candidates.sort((a, b) => {
+        const relA = this.getRelation(n.id, a.ownerId).status === 'war' ? 0.72 : 1;
+        const relB = this.getRelation(n.id, b.ownerId).status === 'war' ? 0.72 : 1;
+        return a.troops * relA - b.troops * relB;
+      });
+      const pick = candidates[0];
+      const advantage = isHard
+        ? def.personality === 'aggressive'
+          ? 1.02
+          : 1.18
+        : def.personality === 'aggressive'
+        ? 1.12
+        : 1.38;
+      if (p.troops > pick.troops * advantage) {
+        this.trySendSquad(p.id, pick.id, isHard ? 0.62 : 0.54);
+        break;
+      }
+    }
+  }
+
+  private recordVictoryAchievements(reason: 'conquest' | 'coalition'): void {
+    this.recordTimelapseFrame(true);
+    saveBestWin(this.elapsedSeconds);
+    this.stats.bestWinSeconds = loadBestWin();
+
+    addVictoryRecord(this.meta, {
+      id: `${Date.now()}`,
+      date: Date.now(),
+      nationId: this.playerNationId,
+      nationName: this.getNationName(this.playerNationId),
+      scenario: this.scenario,
+      difficulty: this.difficulty,
+      elapsedSeconds: Math.floor(this.elapsedSeconds),
+      reason,
+      nukesUsed: this.stats.nukesUsed,
+    });
+    saveGameMeta(this.meta);
+
+    this.unlockAchievement('first_win');
+    if (reason === 'conquest') this.unlockAchievement('conquest_win');
+    if (reason === 'coalition') this.unlockAchievement('coalition_win');
+    if (this.elapsedSeconds <= 480) this.unlockAchievement('blitzkrieg');
+    if (this.stats.nukesUsed === 0) this.unlockAchievement('pacifist_nuke');
+    if (this.meta.clearedScenarios.length >= 2) this.unlockAchievement('era_explorer');
+    if (getNationTrait(this.playerNationId).tier === 'minor') this.unlockAchievement('underdog');
+    if (this.difficulty === 'hard') this.unlockAchievement('hard_win');
+  }
+
+  private checkVictory(): void {
+    let playerCount = 0;
+    let alliedCount = 0;
+    for (const p of Object.values(this.provinces)) {
+      if (p.ownerId === this.playerNationId) {
+        playerCount += 1;
+      } else if (this.getRelation(this.playerNationId, p.ownerId).status === 'alliance') {
+        alliedCount += 1;
+      }
+    }
+
+    if (playerCount === 0) {
+      this.recordTimelapseFrame(true);
+      this.state = 'DEFEAT';
+      this.speed = 0;
+      this.sound.playWarHorn();
+      return;
+    }
+
+    if (playerCount >= this.conquestTarget) {
+      this.victoryReason = 'conquest';
+      this.state = 'VICTORY';
+      this.speed = 0;
+      this.recordVictoryAchievements('conquest');
+      this.sound.playVictory();
+      return;
+    }
+
+    const totalProvs = Object.keys(this.provinces).length;
+    if (playerCount + alliedCount >= this.conquestTarget || playerCount + alliedCount >= totalProvs) {
+      this.victoryReason = 'coalition';
+      this.state = 'VICTORY';
+      this.speed = 0;
+      this.recordVictoryAchievements('coalition');
+      this.sound.playVictory();
+    }
+  }
+
+  private getNationTroops(nationId: string): number {
+    let total = 0;
+    for (const p of Object.values(this.provinces)) {
+      if (p.ownerId === nationId) total += p.troops;
+    }
+    return Math.round(total);
+  }
+
+  private spawnBurst(x: number, y: number, color: string, count: number, kind: MapParticle['kind']): void {
+    for (let i = 0; i < count; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const spd = 18 + Math.random() * 44;
+      this.particles.push({
+        x,
+        y,
+        vx: Math.cos(a) * spd,
+        vy: Math.sin(a) * spd - 6,
+        size: 2 + Math.random() * 3,
+        color,
+        life: 0,
+        maxLife: 0.36 + Math.random() * 0.28,
+        kind,
+      });
+    }
+  }
+
+  private spawnLabel(x: number, y: number, text: string, color: string): void {
+    this.labels.push({ x, y, vy: -20, text, color, life: 0, maxLife: 0.95 });
+  }
+
+  // Zoom-aware Country Ball radius (compact at regional zoom so neighbors like NK/SK fit cleanly)
+  private getBallRadius(pId: string, isSelected: boolean, isPlayerOwned: boolean): number {
+    const isMajor = isPlayerOwned || MAJOR_POWERS.has(pId);
+    if (this.zoom < 1.8) {
+      return isSelected ? 17 : isMajor ? 13.2 : 11;
+    }
+    const grow = Math.min(4.5, Math.max(0, (this.zoom - 3.0) * 0.7));
+    return (isSelected ? 14 : isMajor ? 10.8 : 9.6) + grow;
+  }
+
+  // Decide whether a country ball should be rendered at current zoom level (LOD)
+  // Deliberately excludes hover state so moving the cursor never pops balls in and out
+  private shouldShowBall(p: typeof PROVINCES[number]): boolean {
+    if (p.id === this.selectedProvinceId) return true;
+    const st = this.provinces[p.id];
+    if (st && st.ownerId === this.playerNationId) return true;
+    if (this.zoom >= 2.2) return true;
+    if (this.zoom >= 1.75) return p.area >= 40 || MAJOR_POWERS.has(p.id);
+    if (this.zoom >= 1.35) return p.area >= 155 || MAJOR_POWERS.has(p.id);
+    return p.area >= 680 || MAJOR_POWERS.has(p.id);
+  }
+
+  // Baked EXACTLY ONCE at boot: ocean sphere, graticule, bathymetry halo, shadow, parchment land
+  private bakeStaticTerrain(): void {
+    const s = this.cacheScale;
+    const tctx = this.terrainCacheCtx;
+    tctx.setTransform(s, 0, 0, s, 0, 0);
+    tctx.clearRect(0, 0, MAP_WIDTH, MAP_HEIGHT);
+    tctx.lineJoin = 'round';
+    tctx.lineCap = 'round';
+
+    // Curved ocean sphere
+    const oceanGrad = tctx.createRadialGradient(
+      MAP_WIDTH * 0.48,
+      MAP_HEIGHT * 0.4,
+      50,
+      MAP_WIDTH / 2,
+      MAP_HEIGHT / 2,
+      780
+    );
+    oceanGrad.addColorStop(0, '#326A94');
+    oceanGrad.addColorStop(0.55, '#1F4B6E');
+    oceanGrad.addColorStop(1, '#102A42');
+    tctx.save();
+    tctx.fillStyle = oceanGrad;
+    tctx.fill(this.spherePath);
+    tctx.clip(this.spherePath);
+
+    // Subtle curved latitude/longitude graticule
+    tctx.strokeStyle = 'rgba(203, 224, 240, 0.13)';
+    tctx.lineWidth = 0.6;
+    tctx.stroke(this.graticulePath);
+
+    // Soft coastal continental shelf bathymetry halo
+    tctx.strokeStyle = 'rgba(125, 211, 252, 0.22)';
+    tctx.lineWidth = 3.6;
+    for (const p of PROVINCES) {
+      const path = this.provPaths.get(p.id);
+      if (path) tctx.stroke(path);
+    }
+
+    // Subtle coastline drop shadow
+    tctx.save();
+    tctx.fillStyle = 'rgba(6, 18, 30, 0.34)';
+    tctx.translate(0.65, 1.15);
+    for (const p of PROVINCES) {
+      const path = this.provPaths.get(p.id);
+      if (path) tctx.fill(path);
+    }
+    tctx.restore();
+
+    // Base parchment landmasses
+    tctx.fillStyle = '#ECE6D8';
+    for (const p of PROVINCES) {
+      const path = this.provPaths.get(p.id);
+      if (path) tctx.fill(path);
+    }
+
+    tctx.restore();
+
+    // Subtle outer globe rim
+    tctx.strokeStyle = 'rgba(226, 232, 240, 0.32)';
+    tctx.lineWidth = 1.4;
+    tctx.stroke(this.spherePath);
+  }
+
+  // Re-composite owner tints & diplomatic borders only when ownership or player relations change
+  private bakeWorldMap(now: number): void {
+    if (Object.keys(this.provinces).length === 0) return;
+    const s = this.cacheScale;
+    const wctx = this.worldMapCtx;
+    wctx.setTransform(1, 0, 0, 1, 0, 0);
+    wctx.clearRect(0, 0, this.worldMapCanvas.width, this.worldMapCanvas.height);
+    wctx.drawImage(this.terrainCacheCanvas, 0, 0);
+
+    wctx.setTransform(s, 0, 0, s, 0, 0);
+    wctx.lineJoin = 'round';
+    wctx.lineCap = 'round';
+
+    for (const pDef of PROVINCES) {
+      const path = this.provPaths.get(pDef.id);
+      if (!path) continue;
+      const pState = this.provinces[pDef.id];
+      const isPlayerOwned = pState.ownerId === this.playerNationId;
+      const rel = isPlayerOwned ? null : this.getRelation(this.playerNationId, pState.ownerId);
+
+      wctx.fillStyle = this.getNationAccent(pState.ownerId);
+      wctx.globalAlpha = isPlayerOwned ? 0.34 : 0.25;
+      wctx.fill(path);
+
+      wctx.globalAlpha = 1;
+      wctx.lineWidth = rel?.status === 'war' ? 1.15 : 0.55;
+      wctx.strokeStyle =
+        rel?.status === 'war'
+          ? '#EF4444'
+          : rel?.status === 'alliance'
+          ? '#10B981'
+          : 'rgba(20, 32, 48, 0.54)';
+      wctx.stroke(path);
+    }
+
+    this.cacheDirty = false;
+    this.cacheLastBakeTs = now;
+  }
+
+  // === SMOOTH 60FPS HIGH-DEFINITION RENDER ===
+  private render(): void {
+    const ctx = this.ctx;
+    const cw = this.canvas.width;
+    const ch = this.canvas.height;
+    const dpr = this.dpr;
+    const viewW = cw / dpr;
+    const viewH = ch / dpr;
+    if (cw <= 0 || ch <= 0) return;
+
+    const now = performance.now();
+    // Coalesce rapid captures so gameplay stays silky smooth
+    if (this.cacheDirty && (this.cacheLastBakeTs === 0 || now - this.cacheLastBakeTs > 160)) {
+      this.bakeWorldMap(now);
+    }
+
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'medium';
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+
+    const { scale, offsetX, offsetY } = this.getCanvasTransform();
+    const shakeX =
+      this.shakeTime > 0 && !this.prefersReducedMotion
+        ? (Math.random() - 0.5) * Math.min(8, this.shakeTime * 30) * 2
+        : 0;
+    const shakeY =
+      this.shakeTime > 0 && !this.prefersReducedMotion
+        ? (Math.random() - 0.5) * Math.min(8, this.shakeTime * 30) * 2
+        : 0;
+
+    const toScreenX = (mx: number) => (offsetX + shakeX + mx * scale) / dpr;
+    const toScreenY = (my: number) => (offsetY + shakeY + my * scale) / dpr;
+    const screenScale = scale / dpr;
+
+    // Outer deep-atlas background
+    ctx.fillStyle = '#0a1626';
+    ctx.fillRect(0, 0, cw, ch);
+
+    // ---- LAYER A: Single GPU drawImage blit of the fixed 2x supersampled world map ----
+    ctx.drawImage(
+      this.worldMapCanvas,
+      offsetX + shakeX,
+      offsetY + shakeY,
+      MAP_WIDTH * scale,
+      MAP_HEIGHT * scale
+    );
+
+    // Dynamic vector detail pass: when deeply zoomed (>= 5.5x), redraw only visible
+    // countries in crisp native vector space so coastlines stay razor-sharp up to 14x
+    ctx.save();
+    ctx.translate(offsetX + shakeX, offsetY + shakeY);
+    ctx.scale(scale, scale);
+
+    if (this.zoom >= 5.5) {
+      const pad = 20 / scale;
+      const visMinX = (-offsetX - shakeX) / scale - pad;
+      const visMinY = (-offsetY - shakeY) / scale - pad;
+      const visMaxX = (cw - offsetX - shakeX) / scale + pad;
+      const visMaxY = (ch - offsetY - shakeY) / scale + pad;
+
+      for (const pDef of PROVINCES) {
+        const [bMinX, bMinY, bMaxX, bMaxY] = pDef.bbox;
+        if (bMaxX < visMinX || bMinX > visMaxX || bMaxY < visMinY || bMinY > visMaxY) continue;
+        const path = this.provPaths.get(pDef.id);
+        if (!path) continue;
+        const pState = this.provinces[pDef.id];
+        const isPlayerOwned = pState.ownerId === this.playerNationId;
+        const rel = isPlayerOwned ? null : this.getRelation(this.playerNationId, pState.ownerId);
+
+        ctx.fillStyle = '#ECE6D8';
+        ctx.fill(path);
+
+        ctx.fillStyle = this.getNationAccent(pState.ownerId);
+        ctx.globalAlpha = isPlayerOwned ? 0.34 : 0.25;
+        ctx.fill(path);
+
+        ctx.globalAlpha = 1;
+        ctx.lineWidth = (rel?.status === 'war' ? 1.5 : 0.9) / screenScale;
+        ctx.strokeStyle =
+          rel?.status === 'war'
+            ? '#EF4444'
+            : rel?.status === 'alliance'
+            ? '#10B981'
+            : 'rgba(20, 32, 48, 0.56)';
+        ctx.stroke(path);
+      }
+    }
+
+    const drawOverlay = (id: string, isSelected: boolean, isHovered: boolean) => {
+      const path = this.provPaths.get(id);
+      const pState = this.provinces[id];
+      if (!path || !pState) return;
+
+      if (isSelected) {
+        ctx.fillStyle = this.getNationAccent(pState.ownerId);
+        ctx.globalAlpha = 0.26;
+        ctx.fill(path);
+      } else if (isHovered) {
+        ctx.fillStyle = '#FFFFFF';
+        ctx.globalAlpha = this.dragFromId ? 0.14 : 0.06;
+        ctx.fill(path);
+      }
+      if (pState.hitFlash > 0) {
+        ctx.fillStyle = '#EF4444';
+        ctx.globalAlpha = pState.hitFlash * 0.45;
+        ctx.fill(path);
+      } else if (pState.captureFlash > 0) {
+        ctx.fillStyle = '#FACC15';
+        ctx.globalAlpha = pState.captureFlash * 0.48;
+        ctx.fill(path);
+      }
+      ctx.globalAlpha = 1;
+      if (isSelected) {
+        ctx.lineWidth = 2.4 / screenScale;
+        ctx.strokeStyle = '#FACC15';
+        ctx.stroke(path);
+      } else if (isHovered) {
+        const isDragTarget =
+          this.dragFromId !== null &&
+          PROVINCE_MAP[this.dragFromId]?.neighbors.includes(id);
+        ctx.lineWidth = (isDragTarget ? 2.0 : 1.1) / screenScale;
+        ctx.strokeStyle = isDragTarget
+          ? 'rgba(250, 204, 21, 0.85)'
+          : 'rgba(255, 255, 255, 0.34)';
+        ctx.stroke(path);
+      }
+    };
+
+    for (const pDef of PROVINCES) {
+      const pState = this.provinces[pDef.id];
+      const isSelected = this.selectedProvinceId === pDef.id;
+      const isHovered = this.hoveredProvinceId === pDef.id;
+      if (isSelected || isHovered || pState.hitFlash > 0 || pState.captureFlash > 0) {
+        drawOverlay(pDef.id, isSelected, isHovered);
+      }
+    }
+
+    ctx.restore();
+
+    // ---- LAYER B: Native DPR Screen-Space UI Elements (zero blur, no expensive clip mask!) ----
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    ctx.save();
+
+    // Selected province adjacency & naval routes
+    if (this.selectedProvinceId) {
+      const selDef = PROVINCE_MAP[this.selectedProvinceId];
+      if (selDef) {
+        const sx = toScreenX(selDef.x);
+        const sy = toScreenY(selDef.y);
+        for (const nbId of selDef.neighbors) {
+          const nb = PROVINCE_MAP[nbId];
+          if (!nb) continue;
+          const nx = toScreenX(nb.x);
+          const ny = toScreenY(nb.y);
+          const isSea = selDef.seaLinks?.includes(nbId);
+
+          ctx.save();
+          if (isSea) ctx.setLineDash([5, 5]);
+          ctx.strokeStyle = 'rgba(250, 204, 21, 0.72)';
+          ctx.lineWidth = 1.8;
+          if (Math.abs(nb.x - selDef.x) > MAP_WIDTH * 0.55) {
+            const dir = selDef.x > MAP_WIDTH / 2 ? 1 : -1;
+            ctx.beginPath();
+            ctx.moveTo(sx, sy);
+            ctx.lineTo(sx + dir * 70, sy);
+            ctx.moveTo(nx, ny);
+            ctx.lineTo(nx - dir * 70, ny);
+            ctx.stroke();
+          } else {
+            ctx.beginPath();
+            ctx.moveTo(sx, sy);
+            ctx.lineTo(nx, ny);
+            ctx.stroke();
+          }
+          ctx.restore();
+        }
+      }
+    }
+
+    // Drag-to-Attack arrow
+    if (this.dragFromId && this.hoveredProvinceId !== this.dragFromId) {
+      const srcDef = PROVINCE_MAP[this.dragFromId];
+      const validTarget =
+        this.hoveredProvinceId && srcDef.neighbors.includes(this.hoveredProvinceId)
+          ? PROVINCE_MAP[this.hoveredProvinceId]
+          : null;
+      const sx = toScreenX(srcDef.x);
+      const sy = toScreenY(srcDef.y);
+      const ex = toScreenX(validTarget ? validTarget.x : this.pointerMapX);
+      const ey = toScreenY(validTarget ? validTarget.y : this.pointerMapY);
+
+      ctx.save();
+      ctx.strokeStyle = validTarget ? '#FACC15' : 'rgba(248, 250, 252, 0.72)';
+      ctx.lineWidth = validTarget ? 3.5 : 2.5;
+      ctx.setLineDash([8, 5]);
+      ctx.beginPath();
+      ctx.moveTo(sx, sy);
+      ctx.lineTo(ex, ey);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      const angle = Math.atan2(ey - sy, ex - sx);
+      ctx.translate(ex, ey);
+      ctx.rotate(angle);
+      ctx.fillStyle = validTarget ? '#FACC15' : '#F8FAFC';
+      ctx.beginPath();
+      ctx.moveTo(8, 0);
+      ctx.lineTo(-10, -6.5);
+      ctx.lineTo(-10, 6.5);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Country Balls rendered with deterministic priority (hover never hides neighbors)
+    // At zoom >= 2.15, overlap culling turns OFF completely so EVERY neighboring nation stays visible.
+    const drawCandidates = PROVINCES.filter((p) => this.shouldShowBall(p)).sort((a, b) => {
+      const prio = (p: typeof PROVINCES[number]) => {
+        if (p.id === this.selectedProvinceId) return 10000;
+        if (this.provinces[p.id].ownerId === this.playerNationId) return 5000 + p.area;
+        if (MAJOR_POWERS.has(p.id)) return 2500 + p.area;
+        return p.area;
+      };
+      return prio(b) - prio(a);
+    });
+
+    const cullEnabled = this.zoom < 2.15;
+    const cullPadding = this.zoom < 1.6 ? 10 : 3;
+    const placedCenters: Array<[number, number, number]> = [];
+    const toDraw: Array<{
+      pDef: typeof PROVINCES[number];
+      sx: number;
+      sy: number;
+      radius: number;
+    }> = [];
+
+    for (const pDef of drawCandidates) {
+      const sx = toScreenX(pDef.x);
+      const sy = toScreenY(pDef.y);
+      if (sx < -60 || sx > viewW + 60 || sy < -60 || sy > viewH + 60) continue;
+
+      const pState = this.provinces[pDef.id];
+      const isSelected = this.selectedProvinceId === pDef.id;
+      const isPlayerOwned = pState.ownerId === this.playerNationId;
+      const radius = this.getBallRadius(pDef.id, isSelected, isPlayerOwned);
+
+      if (cullEnabled && !isSelected && !isPlayerOwned) {
+        let collides = false;
+        for (const [ox, oy, or] of placedCenters) {
+          const dx = sx - ox;
+          const dy = sy - oy;
+          const minD = or + radius + cullPadding;
+          if (dx * dx + dy * dy < minD * minD) {
+            collides = true;
+            break;
+          }
+        }
+        if (collides) continue;
+      }
+      placedCenters.push([sx, sy, radius]);
+      toDraw.push({ pDef, sx, sy, radius });
+    }
+
+    // Draw in reverse priority so selected/player balls render cleanly on top
+    for (let i = toDraw.length - 1; i >= 0; i--) {
+      const { pDef, sx, sy, radius } = toDraw[i];
+      const pState = this.provinces[pDef.id];
+      const isSelected = this.selectedProvinceId === pDef.id;
+      const isHovered = this.hoveredProvinceId === pDef.id;
+      const isPlayerOwned = pState.ownerId === this.playerNationId;
+
+      const bob = Math.sin(this.animTime * 2.5 + pDef.x * 0.05) * 1.4;
+      let mood: BallMood = 'calm';
+      if (pState.moodTimer > 0) mood = pState.lastMood;
+      else if (!isPlayerOwned) {
+        const rel = this.getRelation(this.playerNationId, pState.ownerId);
+        if (rel.status === 'war') mood = 'angry';
+        else if (rel.status === 'alliance') mood = 'happy';
+      } else if (pState.morale < 45) {
+        mood = 'worried';
+      }
+
+      ctx.save();
+      ctx.translate(sx, sy + bob);
+
+      if (pState.isCapital) {
+        ctx.beginPath();
+        ctx.arc(0, 0, radius + 3.2 + Math.sin(this.animTime * 3.2) * 1.1, 0, Math.PI * 2);
+        ctx.strokeStyle = 'rgba(245, 158, 11, 0.58)';
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+      }
+
+      if (isSelected) {
+        ctx.beginPath();
+        ctx.ellipse(0, radius * 0.88, radius * 1.12, radius * 0.38, 0, 0, Math.PI * 2);
+        ctx.strokeStyle = 'rgba(250, 204, 21, 0.95)';
+        ctx.lineWidth = 2.2;
+        ctx.stroke();
+      }
+
+      drawCountryBall(ctx, pState.ownerId, radius, {
+        mood,
+        isCapital: pState.isCapital,
+        shadow: true,
+      });
+
+      // Tiny fort shield badge if fortified
+      if (pState.fortLv > 0) {
+        ctx.save();
+        ctx.translate(-radius - 2, -radius * 0.25);
+        ctx.fillStyle = '#334155';
+        ctx.strokeStyle = '#F8FAFC';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(0, -6.5);
+        ctx.lineTo(5.5, -3.5);
+        ctx.lineTo(4.5, 3);
+        ctx.lineTo(0, 6.5);
+        ctx.lineTo(-4.5, 3);
+        ctx.lineTo(-5.5, -3.5);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#FFFFFF';
+        ctx.font = '700 8px "IBM Plex Mono", monospace';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(String(pState.fortLv), 0, 0.5);
+        ctx.restore();
+      }
+
+      // Razor-sharp native-pixel troop badge (compact at mid-zoom so neighbors stay clear)
+      const compact = this.zoom >= 1.8 && this.zoom < 3.2;
+      const labelY = radius + (compact ? 6 : 8.5);
+      const troopStr = String(Math.floor(pState.troops));
+      ctx.font = compact ? '600 9px "IBM Plex Mono", monospace' : '600 10.5px "IBM Plex Mono", monospace';
+      const bw = Math.max(compact ? 18 : 24, Math.ceil(ctx.measureText(troopStr).width) + (compact ? 7 : 10));
+      const bh = compact ? 12.5 : 15;
+      ctx.fillStyle = isPlayerOwned ? '#0F172A' : '#1E293B';
+      ctx.beginPath();
+      ctx.roundRect(-bw / 2, labelY - bh / 2, bw, bh, compact ? 3 : 4);
+      ctx.fill();
+      ctx.strokeStyle = isPlayerOwned ? '#FACC15' : 'rgba(255,255,255,0.34)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.fillStyle = '#F8FAFC';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(troopStr, 0, labelY + 0.5);
+
+      ctx.restore();
+    }
+
+    // Dedicated Japanese country label pass with strict overlap prevention
+    // Iterates highest priority first (toDraw is already priority-descending)
+    const compactLabel = this.zoom >= 1.8 && this.zoom < 3.2;
+    const placedLabels: Array<[number, number, number, number]> = [];
+    for (const item of toDraw) {
+      const { pDef, sx, sy, radius } = item;
+      const isSelected = this.selectedProvinceId === pDef.id;
+      const isHovered = this.hoveredProvinceId === pDef.id;
+      if (!isSelected && !isHovered && !(this.zoom >= 1.65 && MAJOR_POWERS.has(pDef.id)) && this.zoom < 3.0) {
+        continue;
+      }
+
+      const pState = this.provinces[pDef.id];
+      const labelText =
+        pState.ownerId !== pDef.id
+          ? `${pDef.name}`
+          : this.getNationName(pState.ownerId);
+
+      const bob = Math.sin(this.animTime * 2.5 + pDef.x * 0.05) * 1.4;
+      const bh = compactLabel ? 12.5 : 15;
+      const labelOffsetY = radius + (compactLabel ? 6 : 8.5) + bh / 2 + 1.5;
+      const lx = sx;
+      const ly = sy + bob + labelOffsetY;
+
+      ctx.font = compactLabel
+        ? '600 9.5px "Zen Kaku Gothic New", sans-serif'
+        : '600 10.5px "Zen Kaku Gothic New", sans-serif';
+      const lw = ctx.measureText(labelText).width + 6;
+      const lh = compactLabel ? 12 : 13.5;
+      const left = lx - lw / 2;
+      const right = lx + lw / 2;
+      const top = ly;
+      const bottom = ly + lh;
+
+      if (!isSelected && !isHovered) {
+        let overlaps = false;
+        for (const [ol, ot, or, ob] of placedLabels) {
+          if (left < or && right > ol && top < ob && bottom > ot) {
+            overlaps = true;
+            break;
+          }
+        }
+        if (!overlaps) {
+          // Keep labels clear of neighboring Country Ball faces
+          for (const other of toDraw) {
+            if (other.pDef.id === pDef.id) continue;
+            const cr = other.radius + 2;
+            const closestX = Math.max(left, Math.min(other.sx, right));
+            const closestY = Math.max(top, Math.min(other.sy, bottom));
+            const dx = other.sx - closestX;
+            const dy = other.sy - closestY;
+            if (dx * dx + dy * dy < cr * cr) {
+              overlaps = true;
+              break;
+            }
+          }
+        }
+        if (overlaps) continue;
+      }
+
+      placedLabels.push([left, top, right, bottom]);
+      ctx.save();
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.94)';
+      ctx.lineWidth = 2.8;
+      ctx.strokeText(labelText, lx, ly);
+      ctx.fillStyle = '#0f172a';
+      ctx.fillText(labelText, lx, ly);
+      ctx.restore();
+    }
+
+    // Allied Strategic Ping Reticle on the map
+    if (this.alliedPing) {
+      const targetDef = PROVINCE_MAP[this.alliedPing.provinceId];
+      if (targetDef) {
+        const px = toScreenX(targetDef.x);
+        const py = toScreenY(targetDef.y);
+        const pulse = (Math.sin(this.animTime * 6) + 1) * 0.5;
+        const isAtk = this.alliedPing.mode === 'attack';
+        ctx.save();
+        ctx.strokeStyle = isAtk ? '#EF4444' : '#38BDF8';
+        ctx.lineWidth = 2.6;
+        ctx.beginPath();
+        ctx.arc(px, py, 22 + pulse * 10, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.fillStyle = isAtk ? '#DC2626' : '#0284C7';
+        ctx.beginPath();
+        ctx.roundRect(px - 28, py - 46, 56, 17, 6);
+        ctx.fill();
+        ctx.fillStyle = '#FFFFFF';
+        ctx.font = '700 10px "Zen Kaku Gothic New", sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(isAtk ? '⚔ 攻撃目標' : '🛡 防衛要請', px, py - 37.5);
+        ctx.restore();
+      }
+    }
+
+    // Countryballs Comic Speech Bubbles & Meme Reaction Icons
+    for (const b of this.speechBubbles) {
+      const pDef = PROVINCE_MAP[b.provinceId];
+      if (!pDef) continue;
+      const sx = toScreenX(pDef.x);
+      const sy = toScreenY(pDef.y);
+      const pState = this.provinces[pDef.id];
+      const r = this.getBallRadius(b.provinceId, this.selectedProvinceId === b.provinceId, pState?.ownerId === this.playerNationId);
+      const progress = b.life / b.maxLife;
+      const alpha = progress < 0.12 ? progress / 0.12 : progress > 0.8 ? (1 - progress) / 0.2 : 1;
+      const pop = progress < 0.15 ? 0.72 + (progress / 0.15) * 0.34 : progress < 0.22 ? 1.06 - ((progress - 0.15) / 0.07) * 0.06 : 1;
+
+      const iconChar =
+        b.icon === 'anger' ? '💢 '
+        : b.icon === 'sweat' ? '💦 '
+        : b.icon === 'fire' ? '🔥 '
+        : b.icon === 'heart' ? '❤️ '
+        : b.icon === 'crown' ? '👑 '
+        : b.icon === 'alert' ? '❗ '
+        : b.icon === 'star' ? '✨ '
+        : b.icon === 'skull' ? '☠️ '
+        : b.icon === 'shield' ? '🛡 '
+        : '';
+      const txt = `${iconChar}${b.text}`;
+
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, alpha);
+      ctx.translate(sx, sy - r - 18);
+      ctx.scale(pop, pop);
+      ctx.font = '700 11px "Zen Kaku Gothic New", sans-serif';
+      const tw = ctx.measureText(txt).width + 14;
+      const th = 22;
+      const bg =
+        b.tone === 'war' ? '#FEF2F2'
+        : b.tone === 'peace' ? '#ECFDF5'
+        : b.tone === 'panic' ? '#FFFBEB'
+        : b.tone === 'gold' ? '#FEF9C3'
+        : '#FFFFFF';
+      const border =
+        b.tone === 'war' ? '#DC2626'
+        : b.tone === 'peace' ? '#059669'
+        : b.tone === 'panic' ? '#D97706'
+        : b.tone === 'gold' ? '#CA8A04'
+        : '#0F172A';
+
+      ctx.fillStyle = bg;
+      ctx.strokeStyle = border;
+      ctx.lineWidth = 1.9;
+      ctx.beginPath();
+      ctx.roundRect(-tw / 2, -th, tw, th, 8);
+      ctx.fill();
+      ctx.stroke();
+
+      // Comic tail
+      ctx.beginPath();
+      ctx.moveTo(-5, -1);
+      ctx.lineTo(0, 6);
+      ctx.lineTo(5, -1);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = bg;
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.moveTo(-4, -1);
+      ctx.lineTo(4, -1);
+      ctx.stroke();
+
+      ctx.fillStyle = '#0F172A';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(txt, 0, -th / 2 + 0.5);
+      ctx.restore();
+    }
+
+    // Marching Ball Squads (crisp screen pixels)
+    for (const sq of this.squads) {
+      const t = sq.progress;
+      const sx = toScreenX(sq.startX + (sq.endX - sq.startX) * t);
+      const sy = toScreenY(sq.startY + (sq.endY - sq.startY) * t);
+      const hop = Math.abs(Math.sin(t * Math.PI * 6)) * 6;
+      const r = 10;
+
+      ctx.save();
+      ctx.translate(sx, sy - hop);
+      drawCountryBall(ctx, sq.ownerId, r, {
+        facing: sq.endX >= sq.startX ? 1 : -1,
+        tiny: true,
+        shadow: true,
+      });
+      ctx.font = '700 10px "IBM Plex Mono", monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'bottom';
+      ctx.strokeStyle = '#0F172A';
+      ctx.lineWidth = 3;
+      ctx.strokeText(String(sq.troops), 0, -r - 2);
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillText(String(sq.troops), 0, -r - 2);
+      ctx.restore();
+    }
+
+    // Arcing Artillery Shells & Ballistic Nuclear Missiles
+    for (const sh of this.shells) {
+      const t = sh.progress;
+      const sx = toScreenX(sh.startX + (sh.endX - sh.startX) * t);
+      const ly = toScreenY(sh.startY + (sh.endY - sh.startY) * t);
+      const ex = toScreenX(sh.endX);
+      const ey = toScreenY(sh.endY);
+      const isNuke = sh.kind === 'nuke';
+      const y = ly - Math.sin(t * Math.PI) * (isNuke ? 180 : 70);
+      ctx.save();
+      if (isNuke) {
+        // Pulsing hazard target reticle
+        ctx.strokeStyle = 'rgba(250, 204, 21, 0.9)';
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.arc(ex, ey, 16 + (1 - t) * 26, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.strokeStyle = 'rgba(239, 68, 68, 0.85)';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.arc(ex, ey, 8 + (1 - t) * 14, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // Glowing missile trajectory trail
+        ctx.fillStyle = 'rgba(250, 204, 21, 0.35)';
+        ctx.beginPath();
+        ctx.arc(sx, y, 16, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#EF4444';
+        ctx.beginPath();
+        ctx.arc(sx, y, 8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#FEF9C3';
+        ctx.beginPath();
+        ctx.arc(sx, y, 4.2, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.strokeStyle = 'rgba(239, 68, 68, 0.78)';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.arc(ex, ey, 10 + (1 - t) * 14, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.fillStyle = '#F97316';
+        ctx.beginPath();
+        ctx.arc(sx, y, 5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#FEF08A';
+        ctx.beginPath();
+        ctx.arc(sx, y, 2.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // Particles
+    for (const pt of this.particles) {
+      const alpha = Math.max(0, 1 - pt.life / pt.maxLife);
+      const px = toScreenX(pt.x);
+      const py = toScreenY(pt.y);
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      if (pt.kind === 'ring') {
+        ctx.strokeStyle = pt.color;
+        ctx.lineWidth = 2.6 * alpha;
+        ctx.beginPath();
+        ctx.arc(px, py, pt.size * screenScale, 0, Math.PI * 2);
+        ctx.stroke();
+      } else {
+        ctx.fillStyle = pt.color;
+        ctx.beginPath();
+        ctx.arc(px, py, pt.size * 1.1, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // Razor-sharp floating text labels
+    for (const l of this.labels) {
+      const alpha = Math.max(0, 1 - l.life / l.maxLife);
+      const lx = toScreenX(l.x);
+      const ly = toScreenY(l.y);
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.font = '700 12px "Zen Kaku Gothic New", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.strokeStyle = 'rgba(255,255,255,0.95)';
+      ctx.lineWidth = 3.2;
+      ctx.strokeText(l.text, lx, ly);
+      ctx.fillStyle = l.color;
+      ctx.fillText(l.text, lx, ly);
+      ctx.restore();
+    }
+
+    ctx.restore();
+
+    // Nuclear detonation screen flash
+    if (this.nukeFlash > 0) {
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.globalAlpha = Math.min(0.85, this.nukeFlash);
+      ctx.fillStyle = this.nukeFlash > 0.5 ? '#FEFCE8' : '#FDE68A';
+      ctx.fillRect(0, 0, cw, ch);
+      ctx.restore();
+    }
+  }
+
+  private emitHud(force: boolean): void {
+    if (!force && this.state === 'TITLE_MENU') return;
+
+    const pNation = this.nations[this.playerNationId];
+    let goldRate = 0;
+    let foodRate = 0;
+    let troopRate = 0;
+    let totalTroops = 0;
+    let troopCap = 0;
+    let playerProvs = 0;
+    let alliedProvs = 0;
+
+    const playerTrait = getNationTrait(this.playerNationId);
+    const evGold = this.activeEvent?.goldMult ?? 1;
+    const evFood = this.activeEvent?.foodMult ?? 1;
+    const evRegen = this.activeEvent?.regenMult ?? 1;
+
+    for (const p of Object.values(this.provinces)) {
+      if (p.ownerId === this.playerNationId) {
+        const moraleMult = 0.72 + (p.morale / 100) * 0.45;
+        const capBonus = p.isCapital ? 1.18 : 1;
+        goldRate += (1.9 + p.economyLv * 1.7) * moraleMult * capBonus * (playerTrait.goldMult ?? 1) * evGold;
+        foodRate += (1.6 + p.agriLv * 2.0) * moraleMult * (playerTrait.foodMult ?? 1) * evFood;
+        troopRate += (0.45 + p.factoryLv * 0.38) * moraleMult * capBonus * (playerTrait.regenMult ?? 1) * evRegen;
+        totalTroops += p.troops;
+        troopCap += Math.round((26 + p.agriLv * 18) * (playerTrait.capMult ?? 1));
+        playerProvs += 1;
+      } else if (this.getRelation(this.playerNationId, p.ownerId).status === 'alliance') {
+        alliedProvs += 1;
+      }
+    }
+
+    const selProv = this.selectedProvinceId ? this.provinces[this.selectedProvinceId] : null;
+    const selOwner = selProv ? this.nations[selProv.ownerId] : null;
+    const selRel =
+      selProv && selProv.ownerId !== this.playerNationId
+        ? { ...this.getRelation(this.playerNationId, selProv.ownerId) }
+        : null;
+
+    const provCounts: Record<string, number> = {};
+    const troopSums: Record<string, number> = {};
+    for (const p of Object.values(this.provinces)) {
+      provCounts[p.ownerId] = (provCounts[p.ownerId] ?? 0) + 1;
+      troopSums[p.ownerId] = (troopSums[p.ownerId] ?? 0) + p.troops;
+    }
+
+    const activeNations = NATIONS.filter((n) => n.id !== this.playerNationId).map((n) => {
+      const st = this.nations[n.id];
+      const rel = this.getRelation(this.playerNationId, n.id);
+      return {
+        id: n.id,
+        name: this.getNationName(n.id),
+        tier: getNationTrait(n.id).tier,
+        provinces: provCounts[n.id] ?? 0,
+        troops: Math.round(troopSums[n.id] ?? 0),
+        status: rel.status as DiplomaticStatus,
+        opinion: rel.opinion,
+        eliminated: st.eliminated,
+        personality: n.personality,
+      };
+    });
+
+    this.onHudChange({
+      state: this.state,
+      scenario: this.scenario,
+      difficulty: this.difficulty,
+      speed: this.speed,
+      elapsedSeconds: Math.floor(this.elapsedSeconds),
+      playerNationId: this.playerNationId,
+      playerGold: Math.floor(pNation.gold),
+      playerFood: Math.floor(pNation.food),
+      playerGoldRate: Number(goldRate.toFixed(1)),
+      playerFoodRate: Number(foodRate.toFixed(1)),
+      playerTroopRate: Number(troopRate.toFixed(1)),
+      playerTotalTroops: Math.round(totalTroops),
+      playerTroopCap: troopCap,
+      playerProvinces: playerProvs,
+      totalProvinces: PROVINCES.length,
+      conquestTarget: this.conquestTarget,
+      zoom: Number(this.targetZoom.toFixed(2)),
+      playerTech: { ...pNation.tech },
+      defcon: this.defcon,
+      nukeThreat: Math.round(this.nukeThreat),
+      nukeCost: this.getNukeCost(this.playerNationId),
+      nukeLabel: SCENARIOS[this.scenario].nukeLabel,
+      incomingNukeAlert: this.incomingNukeAlert,
+      activeEvent: this.activeEvent ? { ...this.activeEvent } : null,
+      alliedPing: this.alliedPing ? { ...this.alliedPing } : null,
+      timelapseCount: this.timelapseFrames.length,
+      selectedProvinceId: this.selectedProvinceId,
+      selectedProvince: selProv ? { ...selProv } : null,
+      selectedOwner: selOwner ? { ...selOwner } : null,
+      selectedOwnerDisplayName: selProv ? this.getNationName(selProv.ownerId) : null,
+      selectedOwnerTrait: selProv ? getNationTrait(selProv.ownerId) : null,
+      selectedRelationWithPlayer: selRel,
+      activeNations,
+      sendRatio: this.sendRatio,
+      muted: this.sound.isMuted(),
+      news: this.news.slice(0, 6),
+      stats: { ...this.stats },
+      victoryReason: this.victoryReason,
+      alliedProvinces: alliedProvs,
+      saveInfo: this.saveInfo,
+      saveSlots: [...this.saveSlots],
+      activeSaveSlot: this.activeSaveSlot,
+      lastSavedAt: this.lastSavedAt,
+      meta: {
+        unlockedAchievements: { ...this.meta.unlockedAchievements },
+        records: [...this.meta.records],
+        clearedScenarios: [...this.meta.clearedScenarios],
+      },
+      latestAchievement: this.latestAchievement,
+    });
+  }
+}

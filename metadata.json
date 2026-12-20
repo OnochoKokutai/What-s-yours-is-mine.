@@ -1,0 +1,6 @@
+{
+  "name": "月見菓",
+  "description": "同じ和菓子を落として合体させ、満月大福を目指す落ち物パズルゲーム。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
