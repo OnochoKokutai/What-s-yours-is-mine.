@@ -393,6 +393,42 @@ export function OnlineLobbyModal({
       });
 
       if (roomDoc.status === 'playing') {
+        const cleanName = (nickname.trim() || 'プレイヤー').slice(0, 20);
+        const myAcc = (getDisplayedAccessory(meta, myNat) || null) as AccessoryId | null;
+        const mergedPlayers = activePlayers.some((p) => p.uid === user.uid)
+          ? activePlayers.map((p) =>
+              p.uid === user.uid
+                ? {
+                    uid: p.uid,
+                    displayName: cleanName,
+                    nationId: myNat,
+                    accessory: myAcc,
+                    isOnline: true,
+                  }
+                : {
+                    uid: p.uid,
+                    displayName: p.displayName,
+                    nationId: p.nationId,
+                    accessory: (p.accessory || null) as AccessoryId | null,
+                    isOnline: p.isOnline,
+                  }
+            )
+          : [
+              ...activePlayers.map((p) => ({
+                uid: p.uid,
+                displayName: p.displayName,
+                nationId: p.nationId,
+                accessory: (p.accessory || null) as AccessoryId | null,
+                isOnline: p.isOnline,
+              })),
+              {
+                uid: user.uid,
+                displayName: cleanName,
+                nationId: myNat,
+                accessory: myAcc,
+                isOnline: true,
+              },
+            ];
         setJoinedMatchEntered(roomDoc.matchId);
         onEnterOnlineGame(
           {
@@ -402,13 +438,7 @@ export function OnlineLobbyModal({
             myUid: user.uid,
             myNationId: myNat,
             isHost: roomDoc.hostUid === user.uid,
-            players: activePlayers.map((p) => ({
-              uid: p.uid,
-              displayName: p.displayName,
-              nationId: p.nationId,
-              accessory: (p.accessory || null) as AccessoryId | null,
-              isOnline: p.isOnline,
-            })),
+            players: mergedPlayers,
             status: 'playing',
           },
           roomDoc.scenario,

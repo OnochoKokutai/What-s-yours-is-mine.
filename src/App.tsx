@@ -246,7 +246,9 @@ export default function App() {
         accessory: (p.accessory || null) as AccessoryId | null,
         isOnline: p.isOnline,
       }));
-      const hostNow = onlineRoomRef.current?.hostUid === authUser.uid || onlineSession.isHost;
+      const hostNow = onlineRoomRef.current
+        ? onlineRoomRef.current.hostUid === authUser.uid
+        : onlineSession.isHost;
       engineRef.current?.updateOnlinePlayers(mapped, hostNow);
     });
     const heartbeat = window.setInterval(() => {
@@ -265,6 +267,19 @@ export default function App() {
     const { roomId, matchId, isHost } = onlineSession;
     const engine = engineRef.current;
     if (!engine) return;
+
+    const currentMappedPlayers = onlinePlayersRef.current.map((p) => ({
+      uid: p.uid,
+      displayName: p.displayName,
+      nationId: p.nationId,
+      accessory: (p.accessory || null) as AccessoryId | null,
+      isOnline: p.isOnline,
+    }));
+    if (currentMappedPlayers.length > 0) {
+      engine.updateOnlinePlayers(currentMappedPlayers, isHost);
+    } else {
+      engine.updateOnlinePlayers(onlineSession.players, isHost);
+    }
 
     if (isHost) {
       const pushSnapshot = () => {

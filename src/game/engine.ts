@@ -351,6 +351,12 @@ export class WorldWarEngine {
     | null = null;
   private onlineSeq = 0;
   private lastAppliedSeq = 0;
+  private lastSnapshotHostUid = '';
+  private lastSnapshotElapsed = -1;
+  private staleSnapshotStreak = 0;
+  private lastRafTickTs = 0;
+  private lastHostSimTs = 0;
+  private hostBgTimerId: number | null = null;
 
   constructor(canvas: HTMLCanvasElement, onHudChange: (snapshot: HudSnapshot) => void) {
     this.canvas = canvas;
@@ -404,10 +410,14 @@ export class WorldWarEngine {
 
   public startLoop(): void {
     if (this.rafId !== null) return;
-    this.lastTs = performance.now();
+    const startNow = performance.now();
+    this.lastTs = startNow;
+    this.lastRafTickTs = startNow;
+    this.lastHostSimTs = startNow;
     const tick = (now: number) => {
       const rawDt = Math.min(0.05, Math.max(0, (now - this.lastTs) / 1000));
       this.lastTs = now;
+      this.lastRafTickTs = now;
       this.animTime += rawDt;
 
       // Frame-rate independent smooth camera interpolation (panning bypasses lerp for 1:1 response)
@@ -422,11 +432,24 @@ export class WorldWarEngine {
       }
 
       if (this.state === 'PLAYING' && this.speed > 0) {
-        this.step(rawDt * this.speed);
+        if (this.onlineMode && this.onlineIsHost) {
+          // Keep authoritative host clock at true 1.0x speed even during brief frame drops
+          let remaining = Math.min(0.5, Math.max(0, (now - this.lastHostSimTs) / 1000));
+          this.lastHostSimTs = now;
+          while (remaining > 0.0001) {
+            const sub = Math.min(0.05, remaining);
+            this.step(sub * this.speed);
+            remaining -= sub;
+          }
+        } else {
+          this.step(rawDt * this.speed);
+        }
       } else if (this.state === 'TITLE_MENU') {
         this.stepVisualsOnly(rawDt);
+        this.lastHostSimTs = now;
       } else {
         this.stepVisualsOnly(rawDt * 0.5);
+        this.lastHostSimTs = now;
       }
 
       this.render();
@@ -437,12 +460,34 @@ export class WorldWarEngine {
       this.rafId = window.requestAnimationFrame(tick);
     };
     this.rafId = window.requestAnimationFrame(tick);
+
+    // Fallback ticker so an online host tab keeps advancing even when backgrounded/hidden
+    if (this.hostBgTimerId === null) {
+      this.hostBgTimerId = window.setInterval(() => {
+        if (!this.onlineMode || !this.onlineIsHost || this.state !== 'PLAYING' || this.speed <= 0) {
+          return;
+        }
+        const now = performance.now();
+        if (now - this.lastRafTickTs < 450) return;
+        let remaining = Math.min(2.0, Math.max(0, (now - this.lastHostSimTs) / 1000));
+        this.lastHostSimTs = now;
+        while (remaining > 0.0001) {
+          const sub = Math.min(0.05, remaining);
+          this.step(sub * this.speed);
+          remaining -= sub;
+        }
+      }, 250);
+    }
   }
 
   public stopLoop(): void {
     if (this.rafId !== null) {
       window.cancelAnimationFrame(this.rafId);
       this.rafId = null;
+    }
+    if (this.hostBgTimerId !== null) {
+      window.clearInterval(this.hostBgTimerId);
+      this.hostBgTimerId = null;
     }
   }
 
@@ -1172,6 +1217,10 @@ export class WorldWarEngine {
     this.onlineMatchId = params.matchId;
     this.onlineSeq = 0;
     this.lastAppliedSeq = 0;
+    this.lastSnapshotHostUid = '';
+    this.lastSnapshotElapsed = -1;
+    this.staleSnapshotStreak = 0;
+    this.lastHostSimTs = performance.now();
     this.onlineActionCallback = params.onLocalAction;
     this.onlineWinnerCallback = params.onMatchFinished ?? null;
     this.updateOnlinePlayers(params.players, params.isHost);
@@ -1191,8 +1240,17 @@ export class WorldWarEngine {
     players: OnlineSessionInfo['players'],
     isHost: boolean
   ): void {
+    const becameHost = !this.onlineIsHost && isHost;
     this.onlineIsHost = isHost;
+    if (becameHost) {
+      // Continue snapshot sequence monotonically after host migration
+      this.onlineSeq = Math.max(this.onlineSeq, this.lastAppliedSeq);
+      this.lastHostSimTs = performance.now();
+    }
     this.onlineHumanNations = new Set(players.map((p) => p.nationId));
+    if (this.onlineMode && this.playerNationId) {
+      this.onlineHumanNations.add(this.playerNationId);
+    }
     const accMap: Record<string, AccessoryId | null> = {};
     for (const p of players) {
       accMap[p.nationId] = p.accessory ?? null;
@@ -1210,6 +1268,9 @@ export class WorldWarEngine {
     this.onlineWinnerCallback = null;
     this.onlineSeq = 0;
     this.lastAppliedSeq = 0;
+    this.lastSnapshotHostUid = '';
+    this.lastSnapshotElapsed = -1;
+    this.staleSnapshotStreak = 0;
     this.state = 'TITLE_MENU';
     this.speed = 1;
     this.initWorld(this.playerNationId, this.difficulty, this.scenario);
@@ -1258,9 +1319,32 @@ export class WorldWarEngine {
   public applyOnlineSnapshot(snapshot: OnlineWorldSnapshot): void {
     if (!this.onlineMode || this.onlineIsHost) return;
     if (snapshot.matchId !== this.onlineMatchId) return;
-    if (snapshot.seq <= this.lastAppliedSeq) return;
+    const incomingHostUid = typeof snapshot.hostUid === 'string' ? snapshot.hostUid : '';
+    const hostChanged = incomingHostUid !== '' && incomingHostUid !== this.lastSnapshotHostUid;
+    if (!hostChanged && snapshot.seq <= this.lastAppliedSeq) return;
+    if (hostChanged) {
+      this.lastSnapshotHostUid = incomingHostUid;
+      this.lastSnapshotElapsed = -1;
+      this.staleSnapshotStreak = 0;
+    }
     this.lastAppliedSeq = snapshot.seq;
-    this.elapsedSeconds = Math.max(0, Number(snapshot.elapsedSeconds) || 0);
+
+    const snapElapsed = Math.max(0, Number(snapshot.elapsedSeconds) || 0);
+    const hostClockStalled =
+      !hostChanged &&
+      this.lastSnapshotElapsed >= 0 &&
+      snapElapsed <= this.lastSnapshotElapsed;
+    if (hostClockStalled) {
+      this.staleSnapshotStreak += 1;
+    } else {
+      this.staleSnapshotStreak = 0;
+      this.lastSnapshotElapsed = snapElapsed;
+      this.elapsedSeconds = snapElapsed;
+    }
+    // If an older host client is frozen (e.g. backgrounded tab before refresh),
+    // skip overwriting advancing local resources so gold never rubber-bands forever.
+    const ignoreFrozenResources = this.staleSnapshotStreak >= 1;
+
     if (
       snapshot.defcon === 1 ||
       snapshot.defcon === 2 ||
@@ -1282,12 +1366,12 @@ export class WorldWarEngine {
           p.captureFlash = 1;
           mapChanged = true;
         }
-        if (Number.isFinite(cp.t)) p.troops = Math.max(0, cp.t);
+        if (!ignoreFrozenResources && Number.isFinite(cp.t)) p.troops = Math.max(0, cp.t);
         if (Number.isFinite(cp.e)) p.economyLv = Math.max(1, Math.min(5, cp.e));
         if (Number.isFinite(cp.a)) p.agriLv = Math.max(1, Math.min(5, cp.a));
         if (Number.isFinite(cp.f)) p.factoryLv = Math.max(1, Math.min(5, cp.f));
         if (Number.isFinite(cp.d)) p.fortLv = Math.max(0, Math.min(4, cp.d));
-        if (Number.isFinite(cp.m)) p.morale = Math.max(20, Math.min(100, cp.m));
+        if (!ignoreFrozenResources && Number.isFinite(cp.m)) p.morale = Math.max(20, Math.min(100, cp.m));
         p.isCapital = Boolean(cp.c);
       }
     }
@@ -1295,8 +1379,10 @@ export class WorldWarEngine {
       for (const [id, cn] of Object.entries(snapshot.nations)) {
         const n = this.nations[id];
         if (!n || !cn) continue;
-        if (Number.isFinite(cn.g)) n.gold = Math.max(0, cn.g);
-        if (Number.isFinite(cn.f)) n.food = Math.max(0, cn.f);
+        if (!ignoreFrozenResources) {
+          if (Number.isFinite(cn.g)) n.gold = Math.max(0, cn.g);
+          if (Number.isFinite(cn.f)) n.food = Math.max(0, cn.f);
+        }
         if (Number.isFinite(cn.ak)) n.tech.attackLv = Math.max(1, Math.min(5, cn.ak));
         if (Number.isFinite(cn.df)) n.tech.defenseLv = Math.max(1, Math.min(5, cn.df));
         if (Number.isFinite(cn.sp)) n.tech.speedLv = Math.max(1, Math.min(5, cn.sp));
