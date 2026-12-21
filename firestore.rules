@@ -1,0 +1,317 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // === Global Primitives ===
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isServerRoomId(id) {
+      return id in ['server-1', 'server-2', 'server-3', 'server-4', 'server-5'];
+    }
+
+    function isValidScenario(s) {
+      return s in ['modern', 'ww2', 'ww1', 'edo'];
+    }
+
+    function isValidDifficulty(d) {
+      return d in ['easy', 'normal', 'hard'];
+    }
+
+    function isValidRoomStatus(st) {
+      return st in ['waiting', 'playing', 'finished'];
+    }
+
+    function isValidActionType(t) {
+      return t in [
+        'sendSquad',
+        'upgrade',
+        'recruit',
+        'festival',
+        'moveCapital',
+        'fort',
+        'artillery',
+        'nuke',
+        'tech',
+        'gift',
+        'nap',
+        'alliance',
+        'war',
+        'peace',
+        'annex',
+        'callAlly',
+        'pingAlly'
+      ];
+    }
+
+    // === Validation Blueprints ===
+    function isValidRoom(data, roomId) {
+      return data.keys().hasAll([
+          'id', 'name', 'scenario', 'difficulty', 'status',
+          'hostUid', 'winnerNationId', 'matchId', 'elapsedSeconds',
+          'defcon', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'name', 'scenario', 'difficulty', 'status',
+          'hostUid', 'winnerNationId', 'matchId', 'elapsedSeconds',
+          'defcon', 'createdAt', 'updatedAt'
+        ])
+        && data.id == roomId
+        && isServerRoomId(data.id)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 40
+        && data.scenario is string && isValidScenario(data.scenario)
+        && data.difficulty is string && isValidDifficulty(data.difficulty)
+        && data.status is string && isValidRoomStatus(data.status)
+        && isValidId(data.hostUid)
+        && data.winnerNationId is string && data.winnerNationId.size() <= 16
+        && data.matchId is string && data.matchId.size() >= 1 && data.matchId.size() <= 64
+        && data.matchId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.elapsedSeconds is number && data.elapsedSeconds >= 0 && data.elapsedSeconds <= 1000000
+        && data.defcon is number && data.defcon >= 1 && data.defcon <= 5
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRoomState(data) {
+      return data.keys().hasAll([
+          'hostUid', 'matchId', 'seq', 'elapsedSeconds',
+          'defcon', 'nukeThreat', 'provinces', 'nations', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'hostUid', 'matchId', 'seq', 'elapsedSeconds',
+          'defcon', 'nukeThreat', 'provinces', 'nations', 'updatedAt'
+        ])
+        && data.hostUid == request.auth.uid
+        && isValidId(data.hostUid)
+        && data.matchId is string && data.matchId.size() >= 1 && data.matchId.size() <= 64
+        && data.matchId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.seq is number && data.seq >= 0
+        && data.elapsedSeconds is number && data.elapsedSeconds >= 0 && data.elapsedSeconds <= 1000000
+        && data.defcon is number && data.defcon >= 1 && data.defcon <= 5
+        && data.nukeThreat is number && data.nukeThreat >= 0 && data.nukeThreat <= 10000
+        && data.provinces is map && data.provinces.size() <= 220
+        && data.nations is map && data.nations.size() <= 220
+        && data.updatedAt == request.time;
+    }
+
+    function isValidRoomPlayer(data, uid) {
+      return data.keys().hasAll([
+          'uid', 'displayName', 'nationId', 'accessory',
+          'ready', 'isOnline', 'joinedAt', 'lastSeen'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'displayName', 'nationId', 'accessory',
+          'ready', 'isOnline', 'joinedAt', 'lastSeen'
+        ])
+        && data.uid == uid
+        && data.uid == request.auth.uid
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 32
+        && data.nationId is string && data.nationId.size() >= 1 && data.nationId.size() <= 16
+        && data.nationId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.accessory is string && data.accessory.size() <= 24
+        && data.ready is bool
+        && data.isOnline is bool
+        && data.joinedAt is timestamp
+        && data.lastSeen is timestamp;
+    }
+
+    function isValidRoomAction(data, actionId) {
+      return data.keys().hasAll([
+          'id', 'uid', 'nationId', 'matchId', 'type',
+          'provinceId', 'targetId', 'subType', 'ratio', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'uid', 'nationId', 'matchId', 'type',
+          'provinceId', 'targetId', 'subType', 'ratio', 'createdAt'
+        ])
+        && data.id == actionId
+        && data.uid == request.auth.uid
+        && data.nationId is string && data.nationId.size() >= 1 && data.nationId.size() <= 16
+        && data.nationId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.matchId is string && data.matchId.size() >= 1 && data.matchId.size() <= 64
+        && data.matchId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.type is string && isValidActionType(data.type)
+        && data.provinceId is string && data.provinceId.size() <= 16
+        && data.targetId is string && data.targetId.size() <= 16
+        && data.subType is string && data.subType.size() <= 24
+        && data.ratio is number && data.ratio >= 0 && data.ratio <= 1
+        && data.createdAt == request.time;
+    }
+
+    function isRoomPlayer(roomId) {
+      return exists(/databases/$(database)/documents/rooms/$(roomId)/players/$(request.auth.uid));
+    }
+
+    function isRoomHost(roomId) {
+      return get(/databases/$(database)/documents/rooms/$(roomId)).data.hostUid == request.auth.uid;
+    }
+
+    // === Fixed 5 Server Rooms ===
+    match /rooms/{roomId} {
+      allow get: if isSignedIn() && isValidId(roomId) && isServerRoomId(roomId);
+      allow list: if isSignedIn() && isServerRoomId(resource.data.id);
+
+      allow create: if isSignedIn()
+        && isValidId(roomId)
+        && isServerRoomId(roomId)
+        && isValidRoom(incoming(), roomId)
+        && incoming().hostUid == request.auth.uid
+        && incoming().status == 'waiting'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isSignedIn()
+        && isValidId(roomId)
+        && isServerRoomId(roomId)
+        && isValidRoom(incoming(), roomId)
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Host controls room settings, match lifecycle, or transfers host
+          (existing().hostUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'scenario', 'difficulty', 'status', 'hostUid',
+              'winnerNationId', 'matchId', 'elapsedSeconds', 'defcon', 'updatedAt'
+            ]))
+          // Action: Active player takes over host only if previous host left or timed out (>35s)
+          || (existing().hostUid != request.auth.uid
+            && incoming().hostUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['hostUid', 'updatedAt'])
+            && isRoomPlayer(roomId)
+            && (
+              !exists(/databases/$(database)/documents/rooms/$(roomId)/players/$(existing().hostUid))
+              || get(/databases/$(database)/documents/rooms/$(roomId)/players/$(existing().hostUid)).data.isOnline == false
+              || request.time > get(/databases/$(database)/documents/rooms/$(roomId)/players/$(existing().hostUid)).data.lastSeen + duration.value(35, 's')
+            ))
+        );
+
+      allow delete: if false;
+
+      // === Authoritative Compact World Snapshot ===
+      match /state/{stateId} {
+        allow get: if isSignedIn()
+          && isValidId(roomId)
+          && isServerRoomId(roomId)
+          && isValidId(stateId)
+          && stateId == 'current';
+
+        allow list: if false;
+
+        allow create: if isSignedIn()
+          && isValidId(roomId)
+          && isServerRoomId(roomId)
+          && isValidId(stateId)
+          && stateId == 'current'
+          && isValidRoomState(incoming())
+          && isRoomHost(roomId);
+
+        allow update: if isSignedIn()
+          && isValidId(roomId)
+          && isServerRoomId(roomId)
+          && isValidId(stateId)
+          && stateId == 'current'
+          && isValidRoomState(incoming())
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'hostUid', 'matchId', 'seq', 'elapsedSeconds',
+            'defcon', 'nukeThreat', 'provinces', 'nations', 'updatedAt'
+          ])
+          && isRoomHost(roomId);
+
+        allow delete: if false;
+      }
+
+      // === Players Inside Room ===
+      match /players/{uid} {
+        allow get: if isSignedIn()
+          && isValidId(roomId)
+          && isServerRoomId(roomId)
+          && isValidId(uid);
+
+        allow list: if isSignedIn()
+          && exists(/databases/$(database)/documents/rooms/$(roomId))
+          && (resource.data.isOnline == true || resource.data.uid == request.auth.uid);
+
+        allow create: if isSignedIn()
+          && isValidId(roomId)
+          && isServerRoomId(roomId)
+          && isValidId(uid)
+          && uid == request.auth.uid
+          && isValidRoomPlayer(incoming(), uid)
+          && incoming().joinedAt == request.time
+          && incoming().lastSeen == request.time
+          && exists(/databases/$(database)/documents/rooms/$(roomId));
+
+        allow update: if isSignedIn()
+          && isValidId(roomId)
+          && isServerRoomId(roomId)
+          && isValidId(uid)
+          && uid == request.auth.uid
+          && isValidRoomPlayer(incoming(), uid)
+          && incoming().uid == existing().uid
+          && incoming().joinedAt == existing().joinedAt
+          && incoming().lastSeen == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName', 'nationId', 'accessory', 'ready', 'isOnline', 'lastSeen'
+          ]);
+
+        allow delete: if isSignedIn()
+          && isValidId(roomId)
+          && isServerRoomId(roomId)
+          && isValidId(uid)
+          && uid == request.auth.uid;
+      }
+
+      // === Player Action Stream ===
+      match /actions/{actionId} {
+        allow get: if isSignedIn()
+          && isValidId(roomId)
+          && isServerRoomId(roomId)
+          && isValidId(actionId)
+          && isRoomPlayer(roomId);
+
+        allow list: if isSignedIn()
+          && isRoomPlayer(roomId)
+          && resource.data.matchId is string;
+
+        allow create: if isSignedIn()
+          && isValidId(roomId)
+          && isServerRoomId(roomId)
+          && isValidId(actionId)
+          && isValidRoomAction(incoming(), actionId)
+          && isRoomPlayer(roomId)
+          && incoming().matchId == get(/databases/$(database)/documents/rooms/$(roomId)).data.matchId
+          && incoming().nationId == get(/databases/$(database)/documents/rooms/$(roomId)/players/$(request.auth.uid)).data.nationId;
+
+        allow update: if false;
+
+        allow delete: if isSignedIn()
+          && isValidId(roomId)
+          && isServerRoomId(roomId)
+          && isValidId(actionId)
+          && (existing().uid == request.auth.uid || isRoomHost(roomId));
+      }
+    }
+  }
+}

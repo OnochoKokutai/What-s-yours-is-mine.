@@ -14,6 +14,14 @@ import {
 } from './gameContent';
 import { SoundEngine } from './sound';
 import type {
+  CompactNationSnapshot,
+  CompactProvinceSnapshot,
+  OnlineActionDoc,
+  OnlineActionType,
+  OnlineSessionInfo,
+  OnlineWorldSnapshot,
+} from './onlineTypes';
+import type {
   AccessoryDef,
   AccessoryId,
   AchievementDef,
@@ -328,6 +336,21 @@ export class WorldWarEngine {
   private autoSaveTimer = 0;
 
   private prefersReducedMotion = false;
+
+  // Online multiplayer mode state (never alters single-player saves or flow)
+  private onlineMode = false;
+  private onlineIsHost = false;
+  private onlineMatchId = '';
+  private onlineHumanNations: Set<string> = new Set();
+  private onlinePlayerAccessories: Record<string, AccessoryId | null> = {};
+  private onlineActionCallback:
+    | ((action: Omit<OnlineActionDoc, 'id' | 'uid' | 'matchId'>) => void)
+    | null = null;
+  private onlineWinnerCallback:
+    | ((winnerNationId: string, elapsedSeconds: number) => void)
+    | null = null;
+  private onlineSeq = 0;
+  private lastAppliedSeq = 0;
 
   constructor(canvas: HTMLCanvasElement, onHudChange: (snapshot: HudSnapshot) => void) {
     this.canvas = canvas;
@@ -1132,18 +1155,491 @@ export class WorldWarEngine {
     this.emitHud(true);
   }
 
+  public startOnlineGame(params: {
+    nationId: string;
+    scenario: ScenarioId;
+    difficulty: Difficulty;
+    isHost: boolean;
+    matchId: string;
+    players: OnlineSessionInfo['players'];
+    onLocalAction: (action: Omit<OnlineActionDoc, 'id' | 'uid' | 'matchId'>) => void;
+    onMatchFinished?: (winnerNationId: string, elapsedSeconds: number) => void;
+  }): void {
+    this.sound.unlock();
+    this.sound.playWarHorn();
+    this.onlineMode = true;
+    this.onlineIsHost = params.isHost;
+    this.onlineMatchId = params.matchId;
+    this.onlineSeq = 0;
+    this.lastAppliedSeq = 0;
+    this.onlineActionCallback = params.onLocalAction;
+    this.onlineWinnerCallback = params.onMatchFinished ?? null;
+    this.updateOnlinePlayers(params.players, params.isHost);
+    this.activeSaveSlot = null;
+    this.autoSaveTimer = 0;
+    this.latestAccessory = null;
+    this.scenario = params.scenario;
+    this.difficulty = params.difficulty;
+    this.initWorld(params.nationId, params.difficulty, params.scenario);
+    this.state = 'PLAYING';
+    this.speed = 1;
+    this.focusProvince(this.playerNationId, this.getStartingZoom(this.playerNationId));
+    this.emitHud(true);
+  }
+
+  public updateOnlinePlayers(
+    players: OnlineSessionInfo['players'],
+    isHost: boolean
+  ): void {
+    this.onlineIsHost = isHost;
+    this.onlineHumanNations = new Set(players.map((p) => p.nationId));
+    const accMap: Record<string, AccessoryId | null> = {};
+    for (const p of players) {
+      accMap[p.nationId] = p.accessory ?? null;
+    }
+    this.onlinePlayerAccessories = accMap;
+  }
+
+  public exitOnlineMode(): void {
+    this.onlineMode = false;
+    this.onlineIsHost = false;
+    this.onlineMatchId = '';
+    this.onlineHumanNations.clear();
+    this.onlinePlayerAccessories = {};
+    this.onlineActionCallback = null;
+    this.onlineWinnerCallback = null;
+    this.onlineSeq = 0;
+    this.lastAppliedSeq = 0;
+    this.state = 'TITLE_MENU';
+    this.speed = 1;
+    this.initWorld(this.playerNationId, this.difficulty, this.scenario);
+    this.focusProvince(this.playerNationId, this.getStartingZoom(this.playerNationId));
+    this.emitHud(true);
+  }
+
+  public exportOnlineSnapshot(): OnlineWorldSnapshot {
+    this.onlineSeq += 1;
+    const provinces: Record<string, CompactProvinceSnapshot> = {};
+    for (const [id, p] of Object.entries(this.provinces)) {
+      provinces[id] = {
+        o: p.ownerId,
+        t: Math.max(0, Math.round(p.troops)),
+        e: p.economyLv,
+        a: p.agriLv,
+        f: p.factoryLv,
+        d: p.fortLv,
+        m: Math.max(20, Math.min(100, Math.round(p.morale))),
+        c: p.isCapital ? 1 : 0,
+      };
+    }
+    const nations: Record<string, CompactNationSnapshot> = {};
+    for (const [id, n] of Object.entries(this.nations)) {
+      nations[id] = {
+        g: Math.max(0, Math.round(n.gold)),
+        f: Math.max(0, Math.round(n.food)),
+        ak: n.tech.attackLv,
+        df: n.tech.defenseLv,
+        sp: n.tech.speedLv,
+        el: n.eliminated ? 1 : 0,
+      };
+    }
+    return {
+      hostUid: '',
+      matchId: this.onlineMatchId,
+      seq: this.onlineSeq,
+      elapsedSeconds: Math.floor(this.elapsedSeconds),
+      defcon: this.defcon,
+      nukeThreat: Math.round(this.nukeThreat),
+      provinces,
+      nations,
+    };
+  }
+
+  public applyOnlineSnapshot(snapshot: OnlineWorldSnapshot): void {
+    if (!this.onlineMode || this.onlineIsHost) return;
+    if (snapshot.matchId !== this.onlineMatchId) return;
+    if (snapshot.seq <= this.lastAppliedSeq) return;
+    this.lastAppliedSeq = snapshot.seq;
+    this.elapsedSeconds = Math.max(0, Number(snapshot.elapsedSeconds) || 0);
+    if (
+      snapshot.defcon === 1 ||
+      snapshot.defcon === 2 ||
+      snapshot.defcon === 3 ||
+      snapshot.defcon === 4 ||
+      snapshot.defcon === 5
+    ) {
+      this.defcon = snapshot.defcon;
+    }
+    this.nukeThreat = Math.max(0, Number(snapshot.nukeThreat) || 0);
+
+    let mapChanged = false;
+    if (snapshot.provinces && typeof snapshot.provinces === 'object') {
+      for (const [id, cp] of Object.entries(snapshot.provinces)) {
+        const p = this.provinces[id];
+        if (!p || !cp) continue;
+        if (typeof cp.o === 'string' && NATION_MAP[cp.o] && p.ownerId !== cp.o) {
+          p.ownerId = cp.o;
+          p.captureFlash = 1;
+          mapChanged = true;
+        }
+        if (Number.isFinite(cp.t)) p.troops = Math.max(0, cp.t);
+        if (Number.isFinite(cp.e)) p.economyLv = Math.max(1, Math.min(5, cp.e));
+        if (Number.isFinite(cp.a)) p.agriLv = Math.max(1, Math.min(5, cp.a));
+        if (Number.isFinite(cp.f)) p.factoryLv = Math.max(1, Math.min(5, cp.f));
+        if (Number.isFinite(cp.d)) p.fortLv = Math.max(0, Math.min(4, cp.d));
+        if (Number.isFinite(cp.m)) p.morale = Math.max(20, Math.min(100, cp.m));
+        p.isCapital = Boolean(cp.c);
+      }
+    }
+    if (snapshot.nations && typeof snapshot.nations === 'object') {
+      for (const [id, cn] of Object.entries(snapshot.nations)) {
+        const n = this.nations[id];
+        if (!n || !cn) continue;
+        if (Number.isFinite(cn.g)) n.gold = Math.max(0, cn.g);
+        if (Number.isFinite(cn.f)) n.food = Math.max(0, cn.f);
+        if (Number.isFinite(cn.ak)) n.tech.attackLv = Math.max(1, Math.min(5, cn.ak));
+        if (Number.isFinite(cn.df)) n.tech.defenseLv = Math.max(1, Math.min(5, cn.df));
+        if (Number.isFinite(cn.sp)) n.tech.speedLv = Math.max(1, Math.min(5, cn.sp));
+        n.eliminated = Boolean(cn.el);
+      }
+    }
+    if (mapChanged) {
+      this.markMapDirty();
+    }
+    this.emitHud(true);
+  }
+
+  private emitOnlineAction(
+    type: OnlineActionType,
+    payload: {
+      provinceId?: string;
+      targetId?: string;
+      subType?: string;
+      ratio?: number;
+    } = {}
+  ): void {
+    if (!this.onlineMode || this.onlineIsHost || !this.onlineActionCallback) return;
+    this.onlineActionCallback({
+      nationId: this.playerNationId,
+      type,
+      provinceId: payload.provinceId ?? '',
+      targetId: payload.targetId ?? '',
+      subType: payload.subType ?? '',
+      ratio: payload.ratio ?? 0.5,
+    });
+  }
+
+  public applyRemoteAction(action: OnlineActionDoc): void {
+    if (!this.onlineMode || !this.onlineIsHost) return;
+    if (action.matchId !== this.onlineMatchId) return;
+    const actorId = action.nationId;
+    const actor = this.nations[actorId];
+    if (!actor || actor.eliminated) return;
+
+    switch (action.type) {
+      case 'sendSquad': {
+        const src = this.provinces[action.provinceId];
+        if (!src || src.ownerId !== actorId) return;
+        const ratio = Math.max(0.1, Math.min(1, Number(action.ratio) || 0.5));
+        this.trySendSquad(action.provinceId, action.targetId, ratio, true);
+        break;
+      }
+      case 'upgrade': {
+        const p = this.provinces[action.provinceId];
+        if (!p || p.ownerId !== actorId) return;
+        if (action.subType === 'economy' && p.economyLv < 5) {
+          const cost = COSTS.economy(p.economyLv);
+          if (actor.gold >= cost) {
+            actor.gold -= cost;
+            p.economyLv += 1;
+          }
+        } else if (action.subType === 'agri' && p.agriLv < 5) {
+          const cost = COSTS.agri(p.agriLv);
+          if (actor.gold >= cost) {
+            actor.gold -= cost;
+            p.agriLv += 1;
+            p.morale = Math.min(100, p.morale + 4);
+          }
+        } else if (action.subType === 'factory' && p.factoryLv < 5) {
+          const cost = COSTS.factory(p.factoryLv);
+          if (actor.gold >= cost) {
+            actor.gold -= cost;
+            p.factoryLv += 1;
+          }
+        }
+        break;
+      }
+      case 'festival': {
+        const p = this.provinces[action.provinceId];
+        if (!p || p.ownerId !== actorId || p.morale >= 100) return;
+        if (actor.gold >= COSTS.festival) {
+          actor.gold -= COSTS.festival;
+          p.morale = Math.min(100, p.morale + 22);
+        }
+        break;
+      }
+      case 'moveCapital': {
+        const p = this.provinces[action.provinceId];
+        if (!p || p.ownerId !== actorId || p.isCapital) return;
+        if (actor.gold >= COSTS.moveCapital) {
+          actor.gold -= COSTS.moveCapital;
+          for (const prov of Object.values(this.provinces)) {
+            if (prov.ownerId === actorId) prov.isCapital = false;
+          }
+          p.isCapital = true;
+          p.morale = Math.min(100, p.morale + 12);
+        }
+        break;
+      }
+      case 'recruit': {
+        const p = this.provinces[action.provinceId];
+        if (!p || p.ownerId !== actorId) return;
+        if (actor.gold < COSTS.recruit || actor.food < COSTS.recruitFood) return;
+        const trait = getNationTrait(actorId);
+        const cap = Math.round((26 + p.agriLv * 18) * (trait.capMult ?? 1));
+        if (p.troops >= cap) return;
+        actor.gold -= COSTS.recruit;
+        actor.food -= COSTS.recruitFood;
+        p.troops += Math.min(12, Math.max(1, Math.ceil(cap - p.troops)));
+        break;
+      }
+      case 'fort': {
+        const p = this.provinces[action.provinceId];
+        if (!p || p.ownerId !== actorId || p.fortLv >= 4) return;
+        const cost = COSTS.fort(p.fortLv);
+        if (actor.gold >= cost) {
+          actor.gold -= cost;
+          p.fortLv += 1;
+        }
+        break;
+      }
+      case 'tech': {
+        if (action.subType === 'attack' && actor.tech.attackLv < 5) {
+          const c = COSTS.techAttack(actor.tech.attackLv);
+          if (actor.gold >= c) {
+            actor.gold -= c;
+            actor.tech.attackLv += 1;
+          }
+        } else if (action.subType === 'defense' && actor.tech.defenseLv < 5) {
+          const c = COSTS.techDefense(actor.tech.defenseLv);
+          if (actor.gold >= c) {
+            actor.gold -= c;
+            actor.tech.defenseLv += 1;
+          }
+        } else if (action.subType === 'speed' && actor.tech.speedLv < 5) {
+          const c = COSTS.techSpeed(actor.tech.speedLv);
+          if (actor.gold >= c) {
+            actor.gold -= c;
+            actor.tech.speedLv += 1;
+          }
+        }
+        break;
+      }
+      case 'artillery': {
+        const p = this.provinces[action.provinceId];
+        if (!p || p.ownerId === actorId || actor.gold < COSTS.artillery) return;
+        const rel = this.getRelation(actorId, p.ownerId);
+        if (rel.status === 'alliance' || rel.status === 'nap') return;
+        const targetDef = PROVINCE_MAP[p.id];
+        if (!targetDef) return;
+        let originDef = PROVINCE_MAP[actorId] ?? targetDef;
+        let bestDist = Infinity;
+        for (const prov of Object.values(this.provinces)) {
+          if (prov.ownerId !== actorId) continue;
+          const d = PROVINCE_MAP[prov.id];
+          const dist = Math.hypot(d.x - targetDef.x, d.y - targetDef.y);
+          if (dist < bestDist) {
+            bestDist = dist;
+            originDef = d;
+          }
+        }
+        actor.gold -= COSTS.artillery;
+        if (rel.status !== 'war') {
+          rel.status = 'war';
+          rel.opinion = Math.max(-100, rel.opinion - 35);
+          this.markMapDirty();
+        }
+        this.shells.push({
+          id: this.nextId++,
+          ownerId: actorId,
+          startX: originDef.x,
+          startY: originDef.y,
+          endX: targetDef.x,
+          endY: targetDef.y,
+          targetProvinceId: p.id,
+          progress: 0,
+          duration: 0.7,
+          damage: 10 + actor.tech.attackLv * 2,
+        });
+        break;
+      }
+      case 'nuke': {
+        const p = this.provinces[action.provinceId];
+        if (!p || p.ownerId === actorId) return;
+        const nukeCost = this.getNukeCost(actorId);
+        if (actor.gold < nukeCost) return;
+        const targetDef = PROVINCE_MAP[p.id];
+        if (!targetDef) return;
+        let originDef = PROVINCE_MAP[actorId] ?? targetDef;
+        let bestDist = Infinity;
+        for (const prov of Object.values(this.provinces)) {
+          if (prov.ownerId !== actorId) continue;
+          const d = PROVINCE_MAP[prov.id];
+          const dist = Math.hypot(d.x - targetDef.x, d.y - targetDef.y);
+          if (dist < bestDist) {
+            bestDist = dist;
+            originDef = d;
+          }
+        }
+        actor.gold -= nukeCost;
+        const rel = this.getRelation(actorId, p.ownerId);
+        if (rel.status !== 'war') {
+          rel.status = 'war';
+          rel.napTimer = 0;
+          rel.warTime = 0;
+          this.markMapDirty();
+        }
+        rel.opinion = -100;
+        this.nukeThreat += 35;
+        this.defcon = Math.max(1, this.defcon - 1) as 1 | 2 | 3 | 4 | 5;
+        this.shells.push({
+          id: this.nextId++,
+          ownerId: actorId,
+          startX: originDef.x,
+          startY: originDef.y,
+          endX: targetDef.x,
+          endY: targetDef.y,
+          targetProvinceId: p.id,
+          progress: 0,
+          duration: 1.45,
+          damage: 9999,
+          kind: 'nuke',
+        });
+        this.pushNews(
+          `${this.getNationName(actorId)}が${this.getNationName(p.ownerId)}へ${SCENARIOS[this.scenario].nukeLabel}を発射！`,
+          'war'
+        );
+        this.sound.playSiren();
+        break;
+      }
+      case 'gift': {
+        if (!this.nations[action.targetId]) return;
+        const rel = this.getRelation(actorId, action.targetId);
+        if (actor.gold < COSTS.gift || rel.giftCooldown > 0) return;
+        actor.gold -= COSTS.gift;
+        rel.opinion = Math.min(100, rel.opinion + 26);
+        rel.giftCooldown = 8;
+        break;
+      }
+      case 'nap': {
+        if (!this.nations[action.targetId]) return;
+        const rel = this.getRelation(actorId, action.targetId);
+        if (rel.status !== 'neutral' || actor.gold < COSTS.nap || rel.opinion < -10) return;
+        actor.gold -= COSTS.nap;
+        rel.status = 'nap';
+        rel.napTimer = 70;
+        rel.opinion = Math.min(100, rel.opinion + 16);
+        break;
+      }
+      case 'alliance': {
+        if (!this.nations[action.targetId]) return;
+        const rel = this.getRelation(actorId, action.targetId);
+        if (rel.status === 'war' || rel.status === 'alliance' || rel.opinion < 45) return;
+        rel.status = 'alliance';
+        rel.napTimer = 0;
+        rel.opinion = Math.min(100, rel.opinion + 15);
+        this.markMapDirty();
+        break;
+      }
+      case 'war': {
+        if (!this.nations[action.targetId]) return;
+        const rel = this.getRelation(actorId, action.targetId);
+        if (rel.status === 'war') return;
+        rel.status = 'war';
+        rel.napTimer = 0;
+        rel.warTime = 0;
+        rel.opinion = Math.max(-100, rel.opinion - 48);
+        this.markMapDirty();
+        this.pushNews(
+          `${this.getNationName(actorId)}が${this.getNationName(action.targetId)}に宣戦布告！`,
+          'war'
+        );
+        break;
+      }
+      case 'peace': {
+        if (!this.nations[action.targetId]) return;
+        const rel = this.getRelation(actorId, action.targetId);
+        if (rel.status !== 'war') return;
+        const free =
+          this.getNationTroops(actorId) >= this.getNationTroops(action.targetId) * 1.15 ||
+          rel.warTime > 25;
+        const cost = free ? 0 : COSTS.peace;
+        if (actor.gold < cost) return;
+        actor.gold -= cost;
+        rel.status = 'neutral';
+        rel.warTime = 0;
+        rel.opinion = Math.min(20, rel.opinion + 20);
+        this.markMapDirty();
+        break;
+      }
+      case 'annex': {
+        const targetProvs = Object.values(this.provinces).filter(
+          (p) => p.ownerId === action.targetId
+        );
+        if (targetProvs.length !== 1) return;
+        if (this.getNationTroops(actorId) < this.getNationTroops(action.targetId) * 2.5) return;
+        const p = targetProvs[0];
+        p.ownerId = actorId;
+        p.isCapital = false;
+        p.captureFlash = 1;
+        p.morale = Math.max(55, p.morale - 15);
+        this.nations[action.targetId].eliminated = true;
+        this.markMapDirty();
+        this.checkVictory();
+        break;
+      }
+      case 'callAlly': {
+        const rel = this.getRelation(actorId, action.targetId);
+        if (rel.status !== 'alliance' || actor.gold < COSTS.callAlly) return;
+        for (const p of Object.values(this.provinces)) {
+          if (p.ownerId !== action.targetId || p.troops < 6) continue;
+          const enemyNeighbor = PROVINCE_MAP[p.id].neighbors.find((nbId) => {
+            const nb = this.provinces[nbId];
+            if (nb.ownerId === action.targetId || nb.ownerId === actorId) return false;
+            return this.getRelation(actorId, nb.ownerId).status === 'war';
+          });
+          if (enemyNeighbor) {
+            actor.gold -= COSTS.callAlly;
+            this.trySendSquad(p.id, enemyNeighbor, 0.55, true);
+            break;
+          }
+        }
+        break;
+      }
+      case 'pingAlly':
+        break;
+    }
+    this.emitHud(true);
+  }
+
   public returnToTitle(): void {
+    if (this.onlineMode) {
+      this.exitOnlineMode();
+      this.sound.playClick();
+      return;
+    }
     if (this.state === 'PLAYING' || this.state === 'PAUSED') {
       this.saveGame(true);
     }
     this.sound.playClick();
     this.state = 'TITLE_MENU';
-    this.initWorld(this.playerNationId, this.difficulty);
+    this.initWorld(this.playerNationId, this.difficulty, this.scenario);
     this.focusProvince(this.playerNationId, this.getStartingZoom(this.playerNationId));
     this.emitHud(true);
   }
 
   public setSpeed(speed: 0 | 1 | 2): void {
+    if (this.onlineMode) return;
     if (this.state !== 'PLAYING' && this.state !== 'PAUSED') return;
     this.speed = speed;
     this.state = speed === 0 ? 'PAUSED' : 'PLAYING';
@@ -1152,6 +1648,7 @@ export class WorldWarEngine {
   }
 
   public togglePause(): void {
+    if (this.onlineMode) return;
     if (this.state === 'PLAYING') {
       this.state = 'PAUSED';
       this.speed = 0;
@@ -1386,7 +1883,7 @@ export class WorldWarEngine {
     this.emitHud(true);
   }
 
-  public trySendSquad(fromId: string, toId: string, ratio: number): boolean {
+  public trySendSquad(fromId: string, toId: string, ratio: number, isRemote = false): boolean {
     const src = this.provinces[fromId];
     const dst = this.provinces[toId];
     if (!src || !dst) return false;
@@ -1443,6 +1940,13 @@ export class WorldWarEngine {
 
     if (ownerId === this.playerNationId) {
       this.sound.playMarch();
+      if (!isRemote) {
+        this.emitOnlineAction('sendSquad', {
+          provinceId: fromId,
+          targetId: toId,
+          ratio,
+        });
+      }
     }
     return true;
   }
@@ -1461,6 +1965,7 @@ export class WorldWarEngine {
     this.sound.playCoin();
     this.spawnLabel(PROVINCE_MAP[p.id].x, PROVINCE_MAP[p.id].y - 18, `経済Lv.${p.economyLv}`, '#15803D');
     this.spawnBurst(PROVINCE_MAP[p.id].x, PROVINCE_MAP[p.id].y, '#FACC15', 7, 'coin');
+    this.emitOnlineAction('upgrade', { provinceId: p.id, subType: 'economy' });
     this.emitHud(true);
   }
 
@@ -1475,6 +1980,7 @@ export class WorldWarEngine {
     p.morale = Math.min(100, p.morale + 4);
     this.sound.playCoin();
     this.spawnLabel(PROVINCE_MAP[p.id].x, PROVINCE_MAP[p.id].y - 18, `農業Lv.${p.agriLv}`, '#15803D');
+    this.emitOnlineAction('upgrade', { provinceId: p.id, subType: 'agri' });
     this.emitHud(true);
   }
 
@@ -1488,6 +1994,7 @@ export class WorldWarEngine {
     p.factoryLv += 1;
     this.sound.playCoin();
     this.spawnLabel(PROVINCE_MAP[p.id].x, PROVINCE_MAP[p.id].y - 18, `工場Lv.${p.factoryLv}`, '#0369A1');
+    this.emitOnlineAction('upgrade', { provinceId: p.id, subType: 'factory' });
     this.emitHud(true);
   }
 
@@ -1502,6 +2009,7 @@ export class WorldWarEngine {
     p.lastMood = 'happy';
     this.sound.playAlliance();
     this.spawnLabel(PROVINCE_MAP[p.id].x, PROVINCE_MAP[p.id].y - 18, `治安+22%`, '#B45309');
+    this.emitOnlineAction('festival', { provinceId: p.id });
     this.emitHud(true);
   }
 
@@ -1523,6 +2031,7 @@ export class WorldWarEngine {
     this.spawnBubble(p.id, pickLine(BUBBLE_LINES.capitalMoved), { icon: 'crown', tone: 'gold' });
     this.pushNews(`${PROVINCE_MAP[p.id].name}に遷都しました！防衛力と士気が上昇`, 'peace');
     this.unlockAchievement('capital_move');
+    this.emitOnlineAction('moveCapital', { provinceId: p.id });
     this.emitHud(true);
   }
 
@@ -1541,6 +2050,7 @@ export class WorldWarEngine {
     p.troops += gain;
     this.sound.playMarch();
     this.spawnLabel(PROVINCE_MAP[p.id].x, PROVINCE_MAP[p.id].y - 18, `+${gain}兵`, '#1D4ED8');
+    this.emitOnlineAction('recruit', { provinceId: p.id });
     this.emitHud(true);
   }
 
@@ -1554,6 +2064,7 @@ export class WorldWarEngine {
     p.fortLv += 1;
     this.sound.playClick();
     this.spawnLabel(PROVINCE_MAP[p.id].x, PROVINCE_MAP[p.id].y - 18, `要塞Lv.${p.fortLv}`, '#475569');
+    this.emitOnlineAction('fort', { provinceId: p.id });
     this.emitHud(true);
   }
 
@@ -1582,6 +2093,7 @@ export class WorldWarEngine {
       this.pushNews(`国家技術：機動力 Lv.${n.tech.speedLv}`, 'info');
     }
     this.sound.playCoin();
+    this.emitOnlineAction('tech', { subType: kind });
     this.emitHud(true);
   }
 
@@ -1633,6 +2145,7 @@ export class WorldWarEngine {
       damage: 10 + n.tech.attackLv * 2,
     });
     this.sound.playBoom(0.8);
+    this.emitOnlineAction('artillery', { provinceId: p.id });
     this.emitHud(true);
   }
 
@@ -1716,6 +2229,7 @@ export class WorldWarEngine {
 
     // Nuclear deterrence retaliation from surviving nuclear superpowers!
     this.triggerNuclearRetaliation(targetOwnerId);
+    this.emitOnlineAction('nuke', { provinceId: p.id });
     this.emitHud(true);
   }
 
@@ -1782,6 +2296,7 @@ export class WorldWarEngine {
     rel.giftCooldown = 8;
     this.sound.playCoin();
     this.pushNews(`${NATION_MAP[targetNationId].name}へ親善資金を送付（友好度 +26）`, 'peace');
+    this.emitOnlineAction('gift', { targetId: targetNationId });
     this.emitHud(true);
   }
 
@@ -1795,6 +2310,7 @@ export class WorldWarEngine {
     rel.opinion = Math.min(100, rel.opinion + 16);
     this.sound.playAlliance();
     this.pushNews(`${NATION_MAP[targetNationId].name}と不可侵条約を締結`, 'peace');
+    this.emitOnlineAction('nap', { targetId: targetNationId });
     this.emitHud(true);
   }
 
@@ -1812,6 +2328,7 @@ export class WorldWarEngine {
       this.spawnBubble(allyProv.id, pickLine(BUBBLE_LINES.alliance), { icon: 'heart', tone: 'peace' });
     }
     this.pushNews(`${this.getNationName(targetNationId)}と軍事同盟を締結！`, 'peace');
+    this.emitOnlineAction('alliance', { targetId: targetNationId });
     this.checkVictory();
     this.emitHud(true);
   }
@@ -1863,11 +2380,12 @@ export class WorldWarEngine {
       });
       if (enemyNeighbor) {
         n.gold -= COSTS.callAlly;
-        this.trySendSquad(p.id, enemyNeighbor, 0.55);
+        this.trySendSquad(p.id, enemyNeighbor, 0.55, true);
         this.pushNews(
           `同盟国${NATION_MAP[targetNationId].name}が${PROVINCE_MAP[enemyNeighbor].name}へ出撃！`,
           'war'
         );
+        this.emitOnlineAction('callAlly', { targetId: targetNationId });
         launched = true;
         break;
       }
@@ -1888,6 +2406,7 @@ export class WorldWarEngine {
     this.markMapDirty();
     this.sound.playWarHorn();
     this.pushNews(`${NATION_MAP[targetNationId].name}に宣戦布告！`, 'war');
+    this.emitOnlineAction('war', { targetId: targetNationId });
     this.emitHud(true);
   }
 
@@ -1907,6 +2426,7 @@ export class WorldWarEngine {
     this.markMapDirty();
     this.sound.playAlliance();
     this.pushNews(`${NATION_MAP[targetNationId].name}と和平成立`, 'peace');
+    this.emitOnlineAction('peace', { targetId: targetNationId });
     this.emitHud(true);
   }
 
@@ -1926,6 +2446,7 @@ export class WorldWarEngine {
     this.sound.playCapture();
     this.spawnBurst(PROVINCE_MAP[p.id].x, PROVINCE_MAP[p.id].y, '#FACC15', 14, 'spark');
     this.pushNews(`${NATION_MAP[targetNationId].name}が無血併合を受け入れました！`, 'capture');
+    this.emitOnlineAction('annex', { targetId: targetNationId });
     this.checkVictory();
     this.emitHud(true);
   }
@@ -1999,28 +2520,32 @@ export class WorldWarEngine {
 
   private step(dt: number): void {
     this.elapsedSeconds += dt;
-    this.autoSaveTimer += dt;
     this.timelapseTimer += dt;
     if (this.timelapseTimer >= 8) {
       this.timelapseTimer = 0;
       this.recordTimelapseFrame(false);
     }
-    if (this.autoSaveTimer >= AUTO_SAVE_INTERVAL) {
-      this.saveGame(true);
+    if (!this.onlineMode) {
+      this.autoSaveTimer += dt;
+      if (this.autoSaveTimer >= AUTO_SAVE_INTERVAL) {
+        this.saveGame(true);
+      }
     }
     this.stepVisualsOnly(dt);
 
-    // Random world events
+    // Random world events (single-player or online host only)
     if (this.activeEvent) {
       this.activeEvent.remaining -= dt;
       if (this.activeEvent.remaining <= 0) {
         this.activeEvent = null;
       }
     }
-    this.nextEventTimer -= dt;
-    if (this.nextEventTimer <= 0) {
-      this.nextEventTimer = 38 + Math.random() * 20;
-      this.triggerRandomWorldEvent();
+    if (!this.onlineMode || this.onlineIsHost) {
+      this.nextEventTimer -= dt;
+      if (this.nextEventTimer <= 0) {
+        this.nextEventTimer = 38 + Math.random() * 20;
+        this.triggerRandomWorldEvent();
+      }
     }
 
     // Gradual DEFCON cooling
@@ -2063,7 +2588,7 @@ export class WorldWarEngine {
       const trait = getNationTrait(p.ownerId);
       const moraleMult = 0.72 + (p.morale / 100) * 0.45;
       const aiBonus =
-        p.ownerId === this.playerNationId
+        p.ownerId === this.playerNationId || (this.onlineMode && this.onlineHumanNations.has(p.ownerId))
           ? 1
           : this.difficulty === 'easy'
           ? 0.8
@@ -2109,18 +2634,26 @@ export class WorldWarEngine {
       for (const sh of landed) this.resolveShellHit(sh);
     }
 
-    // Staggered AI thinking across 160+ countries
-    for (const n of Object.values(this.nations)) {
-      if (n.id === this.playerNationId || n.eliminated) continue;
-      n.aiTimer -= dt;
-      if (n.aiTimer <= 0) {
-        n.aiTimer =
-          this.difficulty === 'hard'
-            ? 1.8 + Math.random() * 2.2
-            : this.difficulty === 'easy'
-            ? 6.5 + Math.random() * 4.0
-            : 3.8 + Math.random() * 3.2;
-        this.runAiTurn(n);
+    // Staggered AI thinking across 160+ countries (host authoritative in online mode)
+    if (!this.onlineMode || this.onlineIsHost) {
+      for (const n of Object.values(this.nations)) {
+        if (
+          n.id === this.playerNationId ||
+          n.eliminated ||
+          (this.onlineMode && this.onlineHumanNations.has(n.id))
+        ) {
+          continue;
+        }
+        n.aiTimer -= dt;
+        if (n.aiTimer <= 0) {
+          n.aiTimer =
+            this.difficulty === 'hard'
+              ? 1.8 + Math.random() * 2.2
+              : this.difficulty === 'easy'
+              ? 6.5 + Math.random() * 4.0
+              : 3.8 + Math.random() * 3.2;
+          this.runAiTurn(n);
+        }
       }
     }
   }
@@ -2529,6 +3062,38 @@ export class WorldWarEngine {
   }
 
   private checkVictory(): void {
+    if (this.onlineMode && !this.onlineIsHost) return;
+
+    if (this.onlineMode && this.onlineIsHost) {
+      const counts: Record<string, number> = {};
+      for (const p of Object.values(this.provinces)) {
+        counts[p.ownerId] = (counts[p.ownerId] ?? 0) + 1;
+      }
+      for (const [nationId, cnt] of Object.entries(counts)) {
+        if (cnt >= this.conquestTarget) {
+          this.onlineWinnerCallback?.(nationId, this.elapsedSeconds);
+          if (nationId === this.playerNationId) {
+            this.victoryReason = 'conquest';
+            this.state = 'VICTORY';
+            this.speed = 0;
+            this.sound.playVictory();
+          } else {
+            this.state = 'DEFEAT';
+            this.speed = 0;
+            this.sound.playWarHorn();
+          }
+          return;
+        }
+      }
+      if ((counts[this.playerNationId] ?? 0) === 0 && this.onlineHumanNations.size <= 1) {
+        this.recordTimelapseFrame(true);
+        this.state = 'DEFEAT';
+        this.speed = 0;
+        this.sound.playWarHorn();
+      }
+      return;
+    }
+
     let playerCount = 0;
     let alliedCount = 0;
     for (const p of Object.values(this.provinces)) {
@@ -3030,7 +3595,10 @@ export class WorldWarEngine {
         mood,
         isCapital: pState.isCapital,
         shadow: true,
-        accessory: getDisplayedAccessory(this.meta, pState.ownerId),
+        accessory:
+          this.onlineMode && pState.ownerId in this.onlinePlayerAccessories
+            ? this.onlinePlayerAccessories[pState.ownerId]
+            : getDisplayedAccessory(this.meta, pState.ownerId),
       });
 
       // Tiny fort shield badge if fortified

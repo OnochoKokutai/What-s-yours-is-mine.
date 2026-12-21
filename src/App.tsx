@@ -4,11 +4,15 @@
  */
 
 import { useEffect, useRef, useState } from 'react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   Check,
+  Crown,
   FastForward,
   Film,
   FolderOpen,
+  Globe,
+  LogOut,
   Maximize2,
   Minus,
   Pause,
@@ -19,15 +23,19 @@ import {
   Save,
   Trash2,
   Trophy,
+  Users,
   Volume2,
   VolumeX,
 } from 'lucide-react';
 import { AchievementsModal } from './components/AchievementsModal';
 import { CommandPanel } from './components/CommandPanel';
 import { CountryBallIcon } from './components/CountryBallIcon';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { OnlineLobbyModal } from './components/OnlineLobbyModal';
 import { SaveSlotsModal } from './components/SaveSlotsModal';
 import { TimelapseModal } from './components/TimelapseModal';
 import { WorldWarEngine } from './game/engine';
+import { auth } from './game/firebase';
 import {
   ACCESSORIES,
   POWER_TIER_LABEL,
@@ -36,7 +44,25 @@ import {
   getDisplayedAccessory,
   getNationTrait,
 } from './game/gameContent';
-import type { CommandTab, Difficulty, HudSnapshot } from './game/types';
+import {
+  claimRoomHost,
+  deleteProcessedAction,
+  finishRoomMatch,
+  leaveRoomPlayer,
+  publishWorldSnapshot,
+  sendPlayerHeartbeat,
+  submitOnlineAction,
+  subscribeRoom,
+  subscribeRoomActions,
+  subscribeRoomPlayers,
+  subscribeRoomState,
+} from './game/onlineService';
+import type {
+  OnlinePlayerDoc,
+  OnlineRoomDoc,
+  OnlineSessionInfo,
+} from './game/onlineTypes';
+import type { AccessoryId, CommandTab, Difficulty, HudSnapshot, ScenarioId } from './game/types';
 import { NATION_MAP, PROVINCES, REGION_PRESETS } from './game/worldData';
 
 function formatTime(sec: number): string {
@@ -68,6 +94,15 @@ export default function App() {
   const [showTimelapse, setShowTimelapse] = useState(false);
   const [showAchievements, setShowAchievements] = useState(false);
   const [showSaveSlots, setShowSaveSlots] = useState(false);
+  const [showOnlineLobby, setShowOnlineLobby] = useState(false);
+  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [onlineSession, setOnlineSession] = useState<OnlineSessionInfo | null>(null);
+  const [onlineRoom, setOnlineRoom] = useState<OnlineRoomDoc | null>(null);
+  const [onlinePlayers, setOnlinePlayers] = useState<OnlinePlayerDoc[]>([]);
+  const processedActionIdsRef = useRef<Set<string>>(new Set());
+  const onlinePlayersRef = useRef<OnlinePlayerDoc[]>([]);
+  const onlineRoomRef = useRef<OnlineRoomDoc | null>(null);
 
   const handleSave = (slot?: number) => {
     if (typeof slot !== 'number' && hud && hud.activeSaveSlot === null) {
@@ -117,6 +152,159 @@ export default function App() {
       engineRef.current = null;
     };
   }, []);
+
+  // Firebase Auth state listener (only affects online mode; solo needs no login)
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (u) => {
+      setAuthUser(u);
+      setAuthReady(true);
+    });
+    return unsub;
+  }, []);
+
+  useEffect(() => {
+    onlinePlayersRef.current = onlinePlayers;
+  }, [onlinePlayers]);
+
+  useEffect(() => {
+    onlineRoomRef.current = onlineRoom;
+  }, [onlineRoom]);
+
+  const handleLeaveOnlineMatch = async () => {
+    const current = onlineSession;
+    setOnlineSession(null);
+    setOnlineRoom(null);
+    setOnlinePlayers([]);
+    processedActionIdsRef.current.clear();
+    engineRef.current?.exitOnlineMode();
+    if (current) {
+      try {
+        await leaveRoomPlayer(current.roomId);
+      } catch {
+        // ignore leave cleanup error
+      }
+    }
+  };
+
+  const handleEnterOnlineGame = (
+    session: OnlineSessionInfo,
+    scenario: ScenarioId,
+    difficulty: Difficulty
+  ) => {
+    processedActionIdsRef.current.clear();
+    setShowOnlineLobby(false);
+    setOnlineRoom(null);
+    setOnlineSession(session);
+    engineRef.current?.startOnlineGame({
+      nationId: session.myNationId,
+      scenario,
+      difficulty,
+      isHost: session.isHost,
+      matchId: session.matchId,
+      players: session.players,
+      onLocalAction: (action) => {
+        void submitOnlineAction(session.roomId, {
+          nationId: action.nationId,
+          matchId: session.matchId,
+          type: action.type,
+          provinceId: action.provinceId,
+          targetId: action.targetId,
+          subType: action.subType,
+          ratio: action.ratio,
+        });
+      },
+      onMatchFinished: (winnerNationId, elapsedSeconds) => {
+        void finishRoomMatch(session.roomId, winnerNationId, elapsedSeconds);
+      },
+    });
+  };
+
+  // Live room metadata & players subscription during active online match
+  useEffect(() => {
+    if (!onlineSession || !authUser) return;
+    const { roomId } = onlineSession;
+    const unsubRoom = subscribeRoom(roomId, (doc) => {
+      setOnlineRoom(doc);
+      if (doc) {
+        setOnlineSession((prev) =>
+          prev && prev.roomId === roomId
+            ? {
+                ...prev,
+                isHost: doc.hostUid === authUser.uid,
+                status: doc.status,
+              }
+            : prev
+        );
+      }
+    });
+    const unsubPlayers = subscribeRoomPlayers(roomId, (list) => {
+      setOnlinePlayers(list);
+      const mapped = list.map((p) => ({
+        uid: p.uid,
+        displayName: p.displayName,
+        nationId: p.nationId,
+        accessory: (p.accessory || null) as AccessoryId | null,
+        isOnline: p.isOnline,
+      }));
+      const hostNow = onlineRoomRef.current?.hostUid === authUser.uid || onlineSession.isHost;
+      engineRef.current?.updateOnlinePlayers(mapped, hostNow);
+    });
+    const heartbeat = window.setInterval(() => {
+      void sendPlayerHeartbeat(roomId);
+    }, 20000);
+    return () => {
+      unsubRoom();
+      unsubPlayers();
+      window.clearInterval(heartbeat);
+    };
+  }, [onlineSession?.roomId, onlineSession?.matchId, authUser]);
+
+  // Host authoritative sync (action listener + snapshot publishing) vs Guest snapshot receiver
+  useEffect(() => {
+    if (!onlineSession || !authUser) return;
+    const { roomId, matchId, isHost } = onlineSession;
+    const engine = engineRef.current;
+    if (!engine) return;
+
+    if (isHost) {
+      const pushSnapshot = () => {
+        const cur = engineRef.current;
+        if (!cur) return;
+        const snap = cur.exportOnlineSnapshot();
+        void publishWorldSnapshot(roomId, { ...snap, hostUid: authUser.uid });
+      };
+      pushSnapshot();
+      const snapTimer = window.setInterval(pushSnapshot, 2500);
+      const unsubActions = subscribeRoomActions(roomId, matchId, (action) => {
+        if (processedActionIdsRef.current.has(action.id)) return;
+        processedActionIdsRef.current.add(action.id);
+        engineRef.current?.applyRemoteAction(action);
+        void deleteProcessedAction(roomId, action.id);
+      });
+      return () => {
+        window.clearInterval(snapTimer);
+        unsubActions();
+      };
+    }
+
+    const unsubState = subscribeRoomState(roomId, (snap) => {
+      if (snap) {
+        engineRef.current?.applyOnlineSnapshot(snap);
+      }
+    });
+    const hostCheck = window.setInterval(() => {
+      const room = onlineRoomRef.current;
+      if (!room || room.hostUid === authUser.uid) return;
+      const hostPlayer = onlinePlayersRef.current.find((p) => p.uid === room.hostUid);
+      if (!hostPlayer || !hostPlayer.isOnline || Date.now() - hostPlayer.lastSeenMs > 38000) {
+        void claimRoomHost(roomId);
+      }
+    }, 10000);
+    return () => {
+      unsubState();
+      window.clearInterval(hostCheck);
+    };
+  }, [onlineSession?.roomId, onlineSession?.matchId, onlineSession?.isHost, authUser]);
 
   // Automatically switch to Diplomacy when selecting a foreign country
   useEffect(() => {
@@ -178,7 +366,13 @@ export default function App() {
       <header className="h-14 px-3 sm:px-5 flex items-center justify-between gap-4 border-b border-white/10 bg-[#0b1523] shrink-0 z-20">
         <button
           type="button"
-          onClick={() => engineRef.current?.returnToTitle()}
+          onClick={() => {
+            if (onlineSession) {
+              void handleLeaveOnlineMatch();
+            } else {
+              engineRef.current?.returnToTitle();
+            }
+          }}
           className="flex items-center gap-2.5 text-left whitespace-nowrap shrink-0 hover:opacity-90 transition-opacity"
         >
           <CountryBallIcon
@@ -239,7 +433,7 @@ export default function App() {
         )}
 
         <div className="flex items-center gap-2 shrink-0">
-          {hud && (hud.state === 'PLAYING' || hud.state === 'PAUSED') ? (
+          {hud && (hud.state === 'PLAYING' || hud.state === 'PAUSED') && !onlineSession ? (
             <div className="flex items-center gap-0.5 p-0.5 rounded-lg bg-slate-900 border border-white/10">
               <button
                 type="button"
@@ -305,52 +499,80 @@ export default function App() {
             {hud?.muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
           </button>
 
-          {hud && (hud.state === 'PLAYING' || hud.state === 'PAUSED') ? (
-            <div className="flex items-center gap-1">
+          {onlineSession ? (
+            <div className="flex items-center gap-1.5">
+              <div className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-sky-500/15 border border-sky-400/40 text-[11px] text-sky-100 whitespace-nowrap">
+                <Globe className="w-3.5 h-3.5 text-sky-300" />
+                <span>{onlineSession.roomName}</span>
+                <span className="text-slate-400">·</span>
+                <Users className="w-3 h-3 text-sky-300" />
+                <span>{Math.max(1, onlinePlayers.length)}人</span>
+                {onlineSession.isHost ? (
+                  <span className="inline-flex items-center gap-0.5 text-amber-300 font-semibold">
+                    <Crown className="w-3 h-3" />
+                    ホスト
+                  </span>
+                ) : null}
+              </div>
               <button
                 type="button"
-                onClick={() => handleSave()}
-                className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
-                  justSaved
-                    ? 'bg-emerald-600/25 border-emerald-400/60 text-emerald-200'
-                    : 'bg-slate-800/80 border-white/15 text-slate-100 hover:bg-slate-700/80'
-                }`}
-                title={
-                  hud.activeSaveSlot !== null
-                    ? `スロット ${hud.activeSaveSlot + 1} に保存（30秒ごとに自動セーブ）`
-                    : '保存先スロットを選択'
-                }
+                onClick={() => void handleLeaveOnlineMatch()}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg bg-slate-800 hover:bg-slate-700 border border-white/15 text-slate-100 transition-colors whitespace-nowrap"
               >
-                {justSaved ? <Check className="w-3.5 h-3.5" /> : <Save className="w-3.5 h-3.5" />}
-                <span>
-                  {justSaved
-                    ? '保存済'
-                    : hud.activeSaveSlot !== null
-                    ? `保存(${hud.activeSaveSlot + 1})`
-                    : 'セーブ'}
-                </span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowSaveSlots(true)}
-                className="w-8 h-8 flex items-center justify-center rounded-lg bg-slate-800/80 border border-white/15 text-slate-200 hover:text-white hover:bg-slate-700/80 transition-colors"
-                aria-label="セーブスロット一覧"
-                title={`セーブスロット管理（${hud.saveSlots.filter(Boolean).length}/${hud.saveSlots.length}枠使用中）`}
-              >
-                <FolderOpen className="w-3.5 h-3.5" />
+                <LogOut className="w-3.5 h-3.5" />
+                <span>退出</span>
               </button>
             </div>
-          ) : null}
+          ) : (
+            <>
+              {hud && (hud.state === 'PLAYING' || hud.state === 'PAUSED') ? (
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => handleSave()}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
+                      justSaved
+                        ? 'bg-emerald-600/25 border-emerald-400/60 text-emerald-200'
+                        : 'bg-slate-800/80 border-white/15 text-slate-100 hover:bg-slate-700/80'
+                    }`}
+                    title={
+                      hud.activeSaveSlot !== null
+                        ? `スロット ${hud.activeSaveSlot + 1} に保存（30秒ごとに自動セーブ）`
+                        : '保存先スロットを選択'
+                    }
+                  >
+                    {justSaved ? <Check className="w-3.5 h-3.5" /> : <Save className="w-3.5 h-3.5" />}
+                    <span>
+                      {justSaved
+                        ? '保存済'
+                        : hud.activeSaveSlot !== null
+                        ? `保存(${hud.activeSaveSlot + 1})`
+                        : 'セーブ'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowSaveSlots(true)}
+                    className="w-8 h-8 flex items-center justify-center rounded-lg bg-slate-800/80 border border-white/15 text-slate-200 hover:text-white hover:bg-slate-700/80 transition-colors"
+                    aria-label="セーブスロット一覧"
+                    title={`セーブスロット管理（${hud.saveSlots.filter(Boolean).length}/${hud.saveSlots.length}枠使用中）`}
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ) : null}
 
-          {hud && hud.state !== 'TITLE_MENU' ? (
-            <button
-              type="button"
-              onClick={() => engineRef.current?.startGame()}
-              className="px-3 py-1.5 text-xs font-medium rounded-lg bg-[#C83E2B] hover:bg-[#b53523] text-white transition-colors whitespace-nowrap"
-            >
-              やり直す
-            </button>
-          ) : null}
+              {hud && hud.state !== 'TITLE_MENU' ? (
+                <button
+                  type="button"
+                  onClick={() => engineRef.current?.startGame()}
+                  className="px-3 py-1.5 text-xs font-medium rounded-lg bg-[#C83E2B] hover:bg-[#b53523] text-white transition-colors whitespace-nowrap"
+                >
+                  やり直す
+                </button>
+              ) : null}
+            </>
+          )}
         </div>
       </header>
 
@@ -678,13 +900,23 @@ export default function App() {
                     </div>
                   ) : null}
 
-                  <button
-                    type="button"
-                    onClick={() => engineRef.current?.startGame()}
-                    className="px-9 py-2.5 text-sm font-semibold rounded-xl bg-[#C83E2B] hover:bg-[#b53523] active:scale-[0.98] text-white shadow-lg transition-all whitespace-nowrap"
-                  >
-                    {playerDisplayName}で「{currentScen.shortName}」を開始
-                  </button>
+                  <div className="flex flex-wrap items-center justify-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => engineRef.current?.startGame()}
+                      className="px-8 py-2.5 text-sm font-semibold rounded-xl bg-[#C83E2B] hover:bg-[#b53523] active:scale-[0.98] text-white shadow-lg transition-all whitespace-nowrap"
+                    >
+                      1人で開始：{playerDisplayName}（{currentScen.shortName}）
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowOnlineLobby(true)}
+                      className="inline-flex items-center gap-2 px-6 py-2.5 text-sm font-semibold rounded-xl bg-sky-500 hover:bg-sky-400 active:scale-[0.98] text-slate-950 shadow-lg transition-all whitespace-nowrap"
+                    >
+                      <Globe className="w-4 h-4" />
+                      <span>オンライン対戦（5サーバー）</span>
+                    </button>
+                  </div>
                   {hud.stats.bestWinSeconds !== null ? (
                     <div className="text-[11px] text-slate-400 font-mono tabular-nums">
                       最短統一記録 {formatTime(hud.stats.bestWinSeconds)}
@@ -781,20 +1013,74 @@ export default function App() {
                   </button>
                 </div>
 
+                {onlineSession ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void handleLeaveOnlineMatch().then(() => setShowOnlineLobby(true));
+                      }}
+                      className="inline-flex items-center gap-2 px-7 py-2.5 text-sm font-semibold rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 transition-colors"
+                    >
+                      <Globe className="w-4 h-4" />
+                      <span>サーバー選択へ戻る</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleLeaveOnlineMatch()}
+                      className="block mx-auto mt-3 text-xs text-slate-300 hover:text-white transition-colors"
+                    >
+                      タイトルへ戻る
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => engineRef.current?.startGame()}
+                      className="inline-flex items-center gap-2 px-7 py-2.5 text-sm font-semibold rounded-xl bg-[#C83E2B] hover:bg-[#b53523] text-white transition-colors"
+                    >
+                      <RotateCcw className="w-4 h-4" />
+                      <span>もう一度プレイ</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => engineRef.current?.returnToTitle()}
+                      className="block mx-auto mt-3 text-xs text-slate-300 hover:text-white transition-colors"
+                    >
+                      時代・国を選び直す
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          ) : null}
+          {/* ONLINE MATCH FINISHED OVERLAY (for guests when host declares match end) */}
+          {onlineSession && onlineRoom?.status === 'finished' && hud && hud.state !== 'VICTORY' && hud.state !== 'DEFEAT' ? (
+            <div className="absolute inset-0 z-30 flex items-center justify-center bg-[#091220]/80 backdrop-blur-sm p-4">
+              <div className="w-full max-w-md bg-[#111e30] border border-white/15 rounded-2xl p-6 text-center shadow-2xl space-y-4">
+                <CountryBallIcon
+                  flagId={onlineRoom.winnerNationId || playerDef.id}
+                  size={68}
+                  mood="happy"
+                />
+                <div>
+                  <p className="text-xs tracking-[0.2em] text-amber-300 mb-1">オンライン対戦終了</p>
+                  <h2 className="text-2xl font-bold text-slate-50">
+                    {(SCENARIOS[onlineRoom.scenario]?.nationNameOverrides[onlineRoom.winnerNationId] ??
+                      NATION_MAP[onlineRoom.winnerNationId]?.name ??
+                      '不明')}{' '}
+                    の勝利！
+                  </h2>
+                </div>
                 <button
                   type="button"
-                  onClick={() => engineRef.current?.startGame()}
-                  className="inline-flex items-center gap-2 px-7 py-2.5 text-sm font-semibold rounded-xl bg-[#C83E2B] hover:bg-[#b53523] text-white transition-colors"
+                  onClick={() => {
+                    void handleLeaveOnlineMatch().then(() => setShowOnlineLobby(true));
+                  }}
+                  className="px-6 py-2.5 text-sm font-semibold rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 transition-colors"
                 >
-                  <RotateCcw className="w-4 h-4" />
-                  <span>もう一度プレイ</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => engineRef.current?.returnToTitle()}
-                  className="block mx-auto mt-3 text-xs text-slate-300 hover:text-white transition-colors"
-                >
-                  時代・国を選び直す
+                  サーバー選択へ戻る
                 </button>
               </div>
             </div>
@@ -850,6 +1136,20 @@ export default function App() {
           }}
           onClose={() => setShowSaveSlots(false)}
         />
+      ) : null}
+      {showOnlineLobby && hud ? (
+        <ErrorBoundary
+          fallbackTitle="オンラインロビー接続エラー"
+          onReset={() => setShowOnlineLobby(false)}
+        >
+          <OnlineLobbyModal
+            user={authUser}
+            authReady={authReady}
+            meta={hud.meta}
+            onEnterOnlineGame={handleEnterOnlineGame}
+            onClose={() => setShowOnlineLobby(false)}
+          />
+        </ErrorBoundary>
       ) : null}
     </div>
   );

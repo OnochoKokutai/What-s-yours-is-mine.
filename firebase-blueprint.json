@@ -1,0 +1,310 @@
+{
+  "entities": {
+    "Room": {
+      "title": "Room",
+      "description": "Fixed online multiplayer server room (server-1 through server-5)",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "enum": ["server-1", "server-2", "server-3", "server-4", "server-5"],
+          "description": "Fixed server room ID"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Display name of the server room"
+        },
+        "scenario": {
+          "type": "string",
+          "enum": ["modern", "ww2", "ww1", "edo"],
+          "description": "Active historical scenario"
+        },
+        "difficulty": {
+          "type": "string",
+          "enum": ["easy", "normal", "hard"],
+          "description": "AI difficulty for unclaimed nations"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["waiting", "playing", "finished"],
+          "description": "Current room lifecycle state"
+        },
+        "hostUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the authoritative host client"
+        },
+        "winnerNationId": {
+          "type": "string",
+          "maxLength": 16,
+          "description": "Nation ID of match winner or empty string"
+        },
+        "matchId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique identifier for the current match run"
+        },
+        "elapsedSeconds": {
+          "type": "number",
+          "description": "Elapsed match time in seconds"
+        },
+        "defcon": {
+          "type": "number",
+          "description": "Current DEFCON level (1..5)"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when room was created"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last room update"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "scenario",
+        "difficulty",
+        "status",
+        "hostUid",
+        "winnerNationId",
+        "matchId",
+        "elapsedSeconds",
+        "defcon",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RoomState": {
+      "title": "RoomState",
+      "description": "Compact authoritative world snapshot stored at state/current using native maps",
+      "type": "object",
+      "properties": {
+        "hostUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the host that wrote this snapshot"
+        },
+        "matchId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Match ID this snapshot belongs to"
+        },
+        "seq": {
+          "type": "number",
+          "description": "Monotonically increasing snapshot sequence number"
+        },
+        "elapsedSeconds": {
+          "type": "number",
+          "description": "Elapsed match seconds"
+        },
+        "defcon": {
+          "type": "number",
+          "description": "Current DEFCON level (1..5)"
+        },
+        "nukeThreat": {
+          "type": "number",
+          "description": "Global nuclear threat meter"
+        },
+        "provinces": {
+          "type": "object",
+          "description": "Compact native map of provinceId -> { o, t, e, a, f, d, m, c }"
+        },
+        "nations": {
+          "type": "object",
+          "description": "Compact native map of nationId -> { g, f, ak, df, sp, el }"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of snapshot"
+        }
+      },
+      "required": [
+        "hostUid",
+        "matchId",
+        "seq",
+        "elapsedSeconds",
+        "defcon",
+        "nukeThreat",
+        "provinces",
+        "nations",
+        "updatedAt"
+      ]
+    },
+    "RoomPlayer": {
+      "title": "RoomPlayer",
+      "description": "Public player presence and claimed nation inside a server room (no PII)",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Authenticated user UID"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "description": "Short public display nickname"
+        },
+        "nationId": {
+          "type": "string",
+          "maxLength": 16,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Claimed ISO numeric nation ID"
+        },
+        "accessory": {
+          "type": "string",
+          "maxLength": 24,
+          "description": "Equipped cosmetic accessory ID or empty string"
+        },
+        "ready": {
+          "type": "boolean",
+          "description": "Whether player is ready to start"
+        },
+        "isOnline": {
+          "type": "boolean",
+          "description": "Whether player is currently connected"
+        },
+        "joinedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when player joined"
+        },
+        "lastSeen": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last heartbeat"
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "nationId",
+        "accessory",
+        "ready",
+        "isOnline",
+        "joinedAt",
+        "lastSeen"
+      ]
+    },
+    "RoomAction": {
+      "title": "RoomAction",
+      "description": "Immutable player command submitted during an online match",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Action document ID"
+        },
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of submitting player"
+        },
+        "nationId": {
+          "type": "string",
+          "maxLength": 16,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Nation ID owned by submitting player"
+        },
+        "matchId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Active match ID"
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "sendSquad",
+            "upgrade",
+            "recruit",
+            "festival",
+            "moveCapital",
+            "fort",
+            "artillery",
+            "nuke",
+            "tech",
+            "gift",
+            "nap",
+            "alliance",
+            "war",
+            "peace",
+            "annex",
+            "callAlly",
+            "pingAlly"
+          ],
+          "description": "Command action type"
+        },
+        "provinceId": {
+          "type": "string",
+          "maxLength": 16,
+          "description": "Source/selected province ID or empty string"
+        },
+        "targetId": {
+          "type": "string",
+          "maxLength": 16,
+          "description": "Target province/nation ID or empty string"
+        },
+        "subType": {
+          "type": "string",
+          "maxLength": 24,
+          "description": "Optional action sub-parameter"
+        },
+        "ratio": {
+          "type": "number",
+          "description": "Optional troop send ratio (0.25..1)"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when action was submitted"
+        }
+      },
+      "required": [
+        "id",
+        "uid",
+        "nationId",
+        "matchId",
+        "type",
+        "provinceId",
+        "targetId",
+        "subType",
+        "ratio",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/rooms/{roomId}": {
+      "schema": { "$ref": "#/entities/Room" },
+      "description": "Fixed 5 online multiplayer server rooms"
+    },
+    "/rooms/{roomId}/state/{stateId}": {
+      "schema": { "$ref": "#/entities/RoomState" },
+      "description": "Compact live world snapshot written by the room host"
+    },
+    "/rooms/{roomId}/players/{uid}": {
+      "schema": { "$ref": "#/entities/RoomPlayer" },
+      "description": "Active players and their claimed nation in a server room"
+    },
+    "/rooms/{roomId}/actions/{actionId}": {
+      "schema": { "$ref": "#/entities/RoomAction" },
+      "description": "Immutable player commands processed authoritatively by the room host"
+    }
+  }
+}
