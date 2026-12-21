@@ -50,6 +50,7 @@ import {
   finishRoomMatch,
   leaveRoomPlayer,
   publishWorldSnapshot,
+  resetRoomToLobby,
   sendPlayerHeartbeat,
   submitOnlineAction,
   subscribeRoom,
@@ -172,12 +173,28 @@ export default function App() {
 
   const handleLeaveOnlineMatch = async () => {
     const current = onlineSession;
+    const wasHost = Boolean(
+      current && (onlineRoomRef.current?.hostUid === current.myUid || current.isHost)
+    );
+    const now = Date.now();
+    const othersActive = current
+      ? onlinePlayersRef.current.filter(
+          (p) => p.uid !== current.myUid && p.isOnline && now - p.lastSeenMs < 45000
+        ).length
+      : 0;
     setOnlineSession(null);
     setOnlineRoom(null);
     setOnlinePlayers([]);
     processedActionIdsRef.current.clear();
     engineRef.current?.exitOnlineMode();
     if (current) {
+      if (wasHost && othersActive === 0) {
+        try {
+          await resetRoomToLobby(current.roomId);
+        } catch {
+          // ignore reset error on exit
+        }
+      }
       try {
         await leaveRoomPlayer(current.roomId);
       } catch {
@@ -282,18 +299,28 @@ export default function App() {
     }
 
     if (isHost) {
+      let lastPushAt = 0;
       const pushSnapshot = () => {
         const cur = engineRef.current;
         if (!cur) return;
+        lastPushAt = Date.now();
         const snap = cur.exportOnlineSnapshot();
         void publishWorldSnapshot(roomId, { ...snap, hostUid: authUser.uid });
       };
+      const pushSnapshotSoon = () => {
+        if (Date.now() - lastPushAt >= 450) {
+          pushSnapshot();
+        }
+      };
       pushSnapshot();
-      const snapTimer = window.setInterval(pushSnapshot, 2500);
+      const snapTimer = window.setInterval(pushSnapshot, 1500);
       const unsubActions = subscribeRoomActions(roomId, matchId, (action) => {
         if (processedActionIdsRef.current.has(action.id)) return;
         processedActionIdsRef.current.add(action.id);
         engineRef.current?.applyRemoteAction(action);
+        if (action.type === 'sendSquad' || action.type === 'artillery' || action.type === 'nuke') {
+          pushSnapshotSoon();
+        }
         void deleteProcessedAction(roomId, action.id);
       });
       return () => {

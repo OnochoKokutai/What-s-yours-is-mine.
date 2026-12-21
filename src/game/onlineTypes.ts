@@ -131,6 +131,26 @@ export interface CompactProvinceSnapshot {
   c: number; // isCapital (1 or 0)
 }
 
+export interface CompactSquadSnapshot {
+  i: number;  // id
+  fr: string; // fromId
+  to: string; // toId
+  t: number;  // troops
+  p: number;  // progress (0..1)
+  s: number;  // speed (progress/sec)
+  r: number;  // isReinforce (1 or 0)
+}
+
+export interface CompactShellSnapshot {
+  i: number;  // id
+  tp: string; // targetProvinceId
+  ox: number; // startX
+  oy: number; // startY
+  p: number;  // progress (0..1)
+  d: number;  // duration (sec)
+  k: number;  // kind (1 = nuke, 0 = artillery)
+}
+
 export interface CompactNationSnapshot {
   g: number;  // gold
   f: number;  // food
@@ -138,6 +158,8 @@ export interface CompactNationSnapshot {
   df: number; // defenseLv
   sp: number; // speedLv
   el: number; // eliminated (1 or 0)
+  q?: CompactSquadSnapshot[]; // active marching squads owned by this nation
+  h?: CompactShellSnapshot[]; // active artillery/nuke shells fired by this nation
 }
 
 export interface OnlineWorldSnapshot {

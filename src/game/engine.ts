@@ -16,6 +16,8 @@ import { SoundEngine } from './sound';
 import type {
   CompactNationSnapshot,
   CompactProvinceSnapshot,
+  CompactShellSnapshot,
+  CompactSquadSnapshot,
   OnlineActionDoc,
   OnlineActionType,
   OnlineSessionInfo,
@@ -1304,6 +1306,47 @@ export class WorldWarEngine {
         el: n.eliminated ? 1 : 0,
       };
     }
+
+    // Embed up to 60 active marching squads inside each owner nation (no rules change needed)
+    const maxSyncedSquads = 60;
+    let squadCount = 0;
+    for (const sq of this.squads) {
+      if (squadCount >= maxSyncedSquads) break;
+      const entry = nations[sq.ownerId];
+      if (!entry) continue;
+      if (!entry.q) entry.q = [];
+      entry.q.push({
+        i: sq.id,
+        fr: sq.fromId,
+        to: sq.toId,
+        t: Math.max(1, Math.round(sq.troops)),
+        p: Math.max(0, Math.min(0.99, Math.round(sq.progress * 100) / 100)),
+        s: Math.max(0.05, Math.round(sq.speed * 1000) / 1000),
+        r: sq.isReinforce ? 1 : 0,
+      } satisfies CompactSquadSnapshot);
+      squadCount += 1;
+    }
+
+    // Embed up to 24 active artillery/nuke shells (prioritize nukes first)
+    const sortedShells = [...this.shells].sort((a, b) => (b.kind === 'nuke' ? 1 : 0) - (a.kind === 'nuke' ? 1 : 0));
+    let shellCount = 0;
+    for (const sh of sortedShells) {
+      if (shellCount >= 24) break;
+      const entry = nations[sh.ownerId];
+      if (!entry) continue;
+      if (!entry.h) entry.h = [];
+      entry.h.push({
+        i: sh.id,
+        tp: sh.targetProvinceId,
+        ox: Math.round(sh.startX),
+        oy: Math.round(sh.startY),
+        p: Math.max(0, Math.min(0.99, Math.round(sh.progress * 100) / 100)),
+        d: Math.max(0.2, Math.round(sh.duration * 100) / 100),
+        k: sh.kind === 'nuke' ? 1 : 0,
+      } satisfies CompactShellSnapshot);
+      shellCount += 1;
+    }
+
     return {
       hostUid: '',
       matchId: this.onlineMatchId,
@@ -1375,6 +1418,18 @@ export class WorldWarEngine {
         p.isCapital = Boolean(cp.c);
       }
     }
+
+    const incomingSquadIds = new Set<number>();
+    const incomingShellIds = new Set<number>();
+    const existingSquadById = new Map<number, MarchingSquad>();
+    for (const sq of this.squads) {
+      if (sq.id < 0) existingSquadById.set(sq.id, sq);
+    }
+    const existingShellById = new Map<number, ArtilleryShell>();
+    for (const sh of this.shells) {
+      if (sh.id < 0) existingShellById.set(sh.id, sh);
+    }
+
     if (snapshot.nations && typeof snapshot.nations === 'object') {
       for (const [id, cn] of Object.entries(snapshot.nations)) {
         const n = this.nations[id];
@@ -1387,8 +1442,114 @@ export class WorldWarEngine {
         if (Number.isFinite(cn.df)) n.tech.defenseLv = Math.max(1, Math.min(5, cn.df));
         if (Number.isFinite(cn.sp)) n.tech.speedLv = Math.max(1, Math.min(5, cn.sp));
         n.eliminated = Boolean(cn.el);
+
+        // Merge live marching squads (AI + other players) using negative IDs
+        if (Array.isArray(cn.q)) {
+          for (const cs of cn.q) {
+            if (!cs || !PROVINCE_MAP[cs.fr] || !PROVINCE_MAP[cs.to]) continue;
+            const remoteId = -(Math.abs(Math.floor(Number(cs.i) || 0)) + 1);
+            incomingSquadIds.add(remoteId);
+            const cur = existingSquadById.get(remoteId);
+            const targetProgress = Math.max(0, Math.min(0.99, Number(cs.p) || 0));
+            const speed = Math.max(0.05, Number(cs.s) || 0.25);
+            const troops = Math.max(1, Math.round(Number(cs.t) || 1));
+            if (cur) {
+              cur.troops = troops;
+              cur.speed = speed;
+              // Gently resync only when drift is noticeable so marching stays silky smooth
+              if (Math.abs(cur.progress - targetProgress) > 0.22) {
+                cur.progress = targetProgress;
+              }
+            } else {
+              // Remove matching optimistic local guest copy to avoid doubled sprites
+              this.squads = this.squads.filter(
+                (ls) =>
+                  !(
+                    ls.id > 0 &&
+                    ls.ownerId === id &&
+                    ls.fromId === cs.fr &&
+                    ls.toId === cs.to &&
+                    ls.progress < 0.75
+                  )
+              );
+              const srcDef = PROVINCE_MAP[cs.fr];
+              const dstDef = PROVINCE_MAP[cs.to];
+              this.squads.push({
+                id: remoteId,
+                ownerId: id,
+                fromId: cs.fr,
+                toId: cs.to,
+                troops,
+                progress: targetProgress,
+                speed,
+                startX: srcDef.x,
+                startY: srcDef.y,
+                endX: dstDef.x,
+                endY: dstDef.y,
+                isReinforce: Boolean(cs.r),
+              });
+            }
+          }
+        }
+
+        // Merge live artillery & nuke shells using negative IDs
+        if (Array.isArray(cn.h)) {
+          for (const csh of cn.h) {
+            if (!csh || !PROVINCE_MAP[csh.tp]) continue;
+            const remoteId = -(Math.abs(Math.floor(Number(csh.i) || 0)) + 1);
+            incomingShellIds.add(remoteId);
+            const cur = existingShellById.get(remoteId);
+            const targetProgress = Math.max(0, Math.min(0.99, Number(csh.p) || 0));
+            const duration = Math.max(0.2, Number(csh.d) || 0.7);
+            const kind: 'artillery' | 'nuke' = csh.k ? 'nuke' : 'artillery';
+            if (cur) {
+              if (Math.abs(cur.progress - targetProgress) > 0.25) {
+                cur.progress = targetProgress;
+              }
+            } else {
+              // Remove matching optimistic local guest copy to avoid doubled shells
+              this.shells = this.shells.filter(
+                (lsh) =>
+                  !(
+                    lsh.id > 0 &&
+                    lsh.ownerId === id &&
+                    lsh.targetProvinceId === csh.tp &&
+                    (lsh.kind ?? 'artillery') === kind
+                  )
+              );
+              const targetDef = PROVINCE_MAP[csh.tp];
+              this.shells.push({
+                id: remoteId,
+                ownerId: id,
+                startX: Number.isFinite(csh.ox) ? csh.ox : targetDef.x,
+                startY: Number.isFinite(csh.oy) ? csh.oy : targetDef.y,
+                endX: targetDef.x,
+                endY: targetDef.y,
+                targetProvinceId: csh.tp,
+                progress: targetProgress,
+                duration,
+                damage: kind === 'nuke' ? 9999 : 12,
+                kind,
+              });
+              if (targetProgress < 0.45) {
+                if (kind === 'nuke') {
+                  this.sound.playSiren();
+                } else {
+                  this.sound.playBoom(0.45);
+                }
+              }
+            }
+          }
+        }
       }
     }
+
+    if (!ignoreFrozenResources) {
+      // Prune remote squads/shells that already finished on the host
+      this.squads = this.squads.filter((sq) => sq.id > 0 || incomingSquadIds.has(sq.id));
+      this.shells = this.shells.filter((sh) => sh.id > 0 || incomingShellIds.has(sh.id));
+    }
+
     if (mapChanged) {
       this.markMapDirty();
     }
@@ -2749,6 +2910,31 @@ export class WorldWarEngine {
     if (!prov) return;
     const def = PROVINCE_MAP[prov.id];
 
+    // On online guests, host-synced shells (negative id) play full impact VFX/sound without double-applying damage
+    if (this.onlineMode && !this.onlineIsHost && sh.id < 0) {
+      prov.hitFlash = 1;
+      if (sh.kind === 'nuke') {
+        this.sound.playNukeBoom();
+        this.shakeTime = Math.max(this.shakeTime, 0.72);
+        if (!this.prefersReducedMotion) this.nukeFlash = 0.92;
+        this.particles.push({
+          x: def.x, y: def.y, vx: 0, vy: 0, size: 14, color: '#FEF08A', life: 0, maxLife: 1.05, kind: 'ring',
+        });
+        this.particles.push({
+          x: def.x, y: def.y, vx: 0, vy: 0, size: 8, color: '#F97316', life: 0, maxLife: 1.25, kind: 'ring',
+        });
+        this.spawnBurst(def.x, def.y, '#FEF08A', 22, 'spark');
+        this.spawnBurst(def.x, def.y, '#F97316', 20, 'smoke');
+        this.spawnBurst(def.x, def.y, '#334155', 16, 'smoke');
+        this.spawnBubble(prov.id, pickLine(BUBBLE_LINES.nukeHit), { icon: 'skull', tone: 'panic', duration: 4.5 });
+      } else {
+        this.sound.playBoom(0.95);
+        this.shakeTime = Math.max(this.shakeTime, 0.14);
+        this.spawnBurst(def.x, def.y, '#F97316', 10, 'smoke');
+      }
+      return;
+    }
+
     if (sh.kind === 'nuke') {
       const primaryKilled = Math.max(0, Math.round(prov.troops - 1));
       prov.troops = 1;
@@ -2849,6 +3035,15 @@ export class WorldWarEngine {
     const dst = this.provinces[sq.toId];
     if (!dst) return;
     const dstDef = PROVINCE_MAP[dst.id];
+
+    // On online guests, host-synced squads (negative id) play subtle arrival VFX without double-applying combat
+    if (this.onlineMode && !this.onlineIsHost && sq.id < 0) {
+      if (sq.ownerId !== dst.ownerId) {
+        dst.hitFlash = Math.max(dst.hitFlash, 0.55);
+        this.spawnBurst(dstDef.x, dstDef.y, '#F97316', 5, 'spark');
+      }
+      return;
+    }
 
     if (sq.ownerId === dst.ownerId) {
       dst.troops += sq.troops;

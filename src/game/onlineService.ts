@@ -4,6 +4,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
   limit,
   onSnapshot,
   query,
@@ -277,6 +278,33 @@ export async function sendPlayerHeartbeat(roomId: ServerRoomId): Promise<void> {
     });
   } catch {
     // Non-fatal transient heartbeat failure
+  }
+}
+
+export async function countActiveOtherPlayers(roomId: ServerRoomId): Promise<number> {
+  const uid = auth.currentUser?.uid;
+  if (!uid) return 0;
+  try {
+    const q = query(
+      collection(db, 'rooms', roomId, 'players'),
+      where('isOnline', '==', true),
+      limit(20)
+    );
+    const snap = await getDocs(q);
+    const now = Date.now();
+    let count = 0;
+    snap.forEach((d) => {
+      const raw = d.data();
+      const otherUid = String(raw.uid ?? d.id);
+      if (otherUid === uid) return;
+      const lastSeenMs = toMs(raw.lastSeen);
+      if (Boolean(raw.isOnline) && now - lastSeenMs < 45000) {
+        count += 1;
+      }
+    });
+    return count;
+  } catch {
+    return 0;
   }
 }
 

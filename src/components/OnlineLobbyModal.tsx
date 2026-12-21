@@ -22,6 +22,7 @@ import {
 import { signInWithGoogle, signOutUser } from '../game/firebase';
 import {
   claimRoomHost,
+  countActiveOtherPlayers,
   ensureRoomExists,
   joinOrUpdatePlayer,
   leaveRoomPlayer,
@@ -236,8 +237,8 @@ export function OnlineLobbyModal({
       return;
     }
     if (joinedMatchEntered === roomDoc.matchId) return;
-    // Only auto-enter if the player pressed Ready (or is the Host)
-    if (myPlayer.ready || roomDoc.hostUid === user.uid) {
+    // Only auto-enter guests who explicitly pressed Ready (hosts enter directly via start button)
+    if (myPlayer.ready) {
       setJoinedMatchEntered(roomDoc.matchId);
       onEnterOnlineGame(
         {
@@ -310,6 +311,18 @@ export function OnlineLobbyModal({
         accessory: getDisplayedAccessory(meta, startNation) ?? '',
         ready: false,
       });
+      // If nobody else is active in this room, reset any stale playing/finished match back to waiting
+      const otherActive = await countActiveOtherPlayers(roomId);
+      if (otherActive === 0 && ensured.status !== 'waiting') {
+        if (ensured.hostUid !== user.uid) {
+          await claimRoomHost(roomId);
+        }
+        try {
+          await resetRoomToLobby(roomId);
+        } catch {
+          // non-fatal if another player claimed host at the same instant
+        }
+      }
       autoPickedRoomRef.current = null;
       setSelectedRoomId(roomId);
     } catch {
@@ -322,7 +335,19 @@ export function OnlineLobbyModal({
   const handleLeaveServer = async () => {
     if (!selectedRoomId) return;
     const prevRoom = selectedRoomId;
+    const shouldReset =
+      isHost &&
+      roomDoc &&
+      roomDoc.status !== 'waiting' &&
+      activePlayers.filter((p) => p.uid !== user?.uid).length === 0;
     setSelectedRoomId(null);
+    try {
+      if (shouldReset) {
+        await resetRoomToLobby(prevRoom);
+      }
+    } catch {
+      // ignore reset error on leave
+    }
     try {
       await leaveRoomPlayer(prevRoom);
     } catch {
