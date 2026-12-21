@@ -1,12 +1,12 @@
 {
-  "projectId": "just-alignment-nm2sj",
-  "appId": "1:702959371166:web:1b4ce3d8cd113cf4e80c8f",
-  "apiKey": "AIzaSyDv6ErDFcgAnfK00nZTTscKpIv2R6kKY1I",
-  "authDomain": "just-alignment-nm2sj.firebaseapp.com",
-  "firestoreDatabaseId": "ai-studio-whatsyoursismine-c6ae1994-8875-419f-9fec-e738d88c4aff",
-  "storageBucket": "just-alignment-nm2sj.firebasestorage.app",
-  "messagingSenderId": "702959371166",
-  "measurementId": "",
-  "oAuthClientId": "702959371166-r7a4fnbs5ls7v1a82gi4k2udi0686coq.apps.googleusercontent.com",
+  "projectId": "what-s-yours-is-mine",
+  "appId": "1:701497709992:web:c1b198c93241c8123ab99d",
+  "apiKey": "AIzaSyAtZnRa3hdkCN7GO0gyJtICBYrQdf9R8-Y",
+  "authDomain": "what-s-yours-is-mine.firebaseapp.com",
+  "firestoreDatabaseId": "(default)",
+  "storageBucket": "what-s-yours-is-mine.firebasestorage.app",
+  "messagingSenderId": "701497709992",
+  "measurementId": "G-TW97S2BVHL",
+  "oAuthClientId": "",
   "recaptchaSiteKey": ""
 }
