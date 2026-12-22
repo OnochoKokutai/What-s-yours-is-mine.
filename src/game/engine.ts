@@ -14,6 +14,11 @@ import {
 } from './gameContent';
 import { SoundEngine } from './sound';
 import type {
+  RtcRealtimeEvent,
+  RtcShellEvent,
+  RtcSquadEvent,
+} from './onlineRtc';
+import type {
   CompactNationSnapshot,
   CompactProvinceSnapshot,
   CompactShellSnapshot,
@@ -351,10 +356,15 @@ export class WorldWarEngine {
   private onlineWinnerCallback:
     | ((winnerNationId: string, elapsedSeconds: number) => void)
     | null = null;
+  private onlineRealtimeEventCallback:
+    | ((event: RtcRealtimeEvent) => void)
+    | null = null;
+  private onlineRealtimeConnected = false;
   private onlineSeq = 0;
   private lastAppliedSeq = 0;
   private lastSnapshotHostUid = '';
   private lastSnapshotElapsed = -1;
+  private lastElapsedAdvanceWallMs = 0;
   private staleSnapshotStreak = 0;
   private lastRafTickTs = 0;
   private lastHostSimTs = 0;
@@ -418,6 +428,10 @@ export class WorldWarEngine {
     this.lastHostSimTs = startNow;
     const tick = (now: number) => {
       const rawDt = Math.min(0.05, Math.max(0, (now - this.lastTs) / 1000));
+      if (this.lastRafTickTs > 0 && now - this.lastRafTickTs > 1500) {
+        // Re-bake terrain & borders after returning from a background tab or system sleep
+        this.cacheDirty = true;
+      }
       this.lastTs = now;
       this.lastRafTickTs = now;
       this.animTime += rawDt;
@@ -1211,6 +1225,7 @@ export class WorldWarEngine {
     players: OnlineSessionInfo['players'];
     onLocalAction: (action: Omit<OnlineActionDoc, 'id' | 'uid' | 'matchId'>) => void;
     onMatchFinished?: (winnerNationId: string, elapsedSeconds: number) => void;
+    onRealtimeEvent?: (event: RtcRealtimeEvent) => void;
   }): void {
     this.sound.unlock();
     this.sound.playWarHorn();
@@ -1221,10 +1236,13 @@ export class WorldWarEngine {
     this.lastAppliedSeq = 0;
     this.lastSnapshotHostUid = '';
     this.lastSnapshotElapsed = -1;
+    this.lastElapsedAdvanceWallMs = Date.now();
     this.staleSnapshotStreak = 0;
+    this.onlineRealtimeConnected = false;
     this.lastHostSimTs = performance.now();
     this.onlineActionCallback = params.onLocalAction;
     this.onlineWinnerCallback = params.onMatchFinished ?? null;
+    this.onlineRealtimeEventCallback = params.onRealtimeEvent ?? null;
     this.updateOnlinePlayers(params.players, params.isHost);
     this.activeSaveSlot = null;
     this.autoSaveTimer = 0;
@@ -1236,6 +1254,115 @@ export class WorldWarEngine {
     this.speed = 1;
     this.focusProvince(this.playerNationId, this.getStartingZoom(this.playerNationId));
     this.emitHud(true);
+  }
+
+  public setOnlineRealtimeConnected(connected: boolean): void {
+    this.onlineRealtimeConnected = connected;
+  }
+
+  private emitRealtimeSquad(sq: MarchingSquad): void {
+    if (!this.onlineMode || !this.onlineIsHost || !this.onlineRealtimeEventCallback) return;
+    this.onlineRealtimeEventCallback({
+      kind: 'squad',
+      data: {
+        id: sq.id,
+        ownerId: sq.ownerId,
+        fromId: sq.fromId,
+        toId: sq.toId,
+        troops: Math.max(1, Math.round(sq.troops)),
+        speed: sq.speed,
+        isReinforce: sq.isReinforce,
+      },
+    });
+  }
+
+  private emitRealtimeShell(sh: ArtilleryShell): void {
+    if (!this.onlineMode || !this.onlineIsHost || !this.onlineRealtimeEventCallback) return;
+    this.onlineRealtimeEventCallback({
+      kind: 'shell',
+      data: {
+        id: sh.id,
+        ownerId: sh.ownerId,
+        startX: sh.startX,
+        startY: sh.startY,
+        endX: sh.endX,
+        endY: sh.endY,
+        targetProvinceId: sh.targetProvinceId,
+        duration: sh.duration,
+        kind: sh.kind === 'nuke' ? 'nuke' : 'artillery',
+      },
+    });
+  }
+
+  public applyRealtimeSquad(ev: RtcSquadEvent): void {
+    if (!this.onlineMode || this.onlineIsHost) return;
+    const srcDef = PROVINCE_MAP[ev.fromId];
+    const dstDef = PROVINCE_MAP[ev.toId];
+    if (!srcDef || !dstDef || !NATION_MAP[ev.ownerId]) return;
+    const remoteId = -(Math.abs(Math.floor(Number(ev.id) || 0)) + 1);
+    if (this.squads.some((s) => s.id === remoteId)) return;
+    // Remove matching optimistic local copy to avoid doubled sprites
+    this.squads = this.squads.filter(
+      (ls) =>
+        !(
+          ls.id > 0 &&
+          ls.ownerId === ev.ownerId &&
+          ls.fromId === ev.fromId &&
+          ls.toId === ev.toId &&
+          ls.progress < 0.75
+        )
+    );
+    this.squads.push({
+      id: remoteId,
+      ownerId: ev.ownerId,
+      fromId: ev.fromId,
+      toId: ev.toId,
+      troops: Math.max(1, Math.round(Number(ev.troops) || 1)),
+      progress: 0,
+      speed: Math.max(0.05, Number(ev.speed) || 0.25),
+      startX: srcDef.x,
+      startY: srcDef.y,
+      endX: dstDef.x,
+      endY: dstDef.y,
+      isReinforce: Boolean(ev.isReinforce),
+    });
+  }
+
+  public applyRealtimeShell(ev: RtcShellEvent): void {
+    if (!this.onlineMode || this.onlineIsHost) return;
+    const targetDef = PROVINCE_MAP[ev.targetProvinceId];
+    if (!targetDef || !NATION_MAP[ev.ownerId]) return;
+    const remoteId = -(Math.abs(Math.floor(Number(ev.id) || 0)) + 1);
+    if (this.shells.some((s) => s.id === remoteId)) return;
+    const kind: 'artillery' | 'nuke' = ev.kind === 'nuke' ? 'nuke' : 'artillery';
+    // Remove matching optimistic local copy to avoid doubled shells
+    this.shells = this.shells.filter(
+      (lsh) =>
+        !(
+          lsh.id > 0 &&
+          lsh.ownerId === ev.ownerId &&
+          lsh.targetProvinceId === ev.targetProvinceId &&
+          (lsh.kind ?? 'artillery') === kind
+        )
+    );
+    this.shells.push({
+      id: remoteId,
+      ownerId: ev.ownerId,
+      startX: Number.isFinite(ev.startX) ? ev.startX : targetDef.x,
+      startY: Number.isFinite(ev.startY) ? ev.startY : targetDef.y,
+      endX: Number.isFinite(ev.endX) ? ev.endX : targetDef.x,
+      endY: Number.isFinite(ev.endY) ? ev.endY : targetDef.y,
+      targetProvinceId: ev.targetProvinceId,
+      progress: 0,
+      duration: Math.max(0.2, Number(ev.duration) || 0.7),
+      damage: kind === 'nuke' ? 9999 : 12,
+      kind,
+    });
+    if (kind === 'nuke') {
+      this.sound.playSiren();
+    } else {
+      this.sound.playBoom(0.45);
+    }
   }
 
   public updateOnlinePlayers(
@@ -1268,10 +1395,13 @@ export class WorldWarEngine {
     this.onlinePlayerAccessories = {};
     this.onlineActionCallback = null;
     this.onlineWinnerCallback = null;
+    this.onlineRealtimeEventCallback = null;
+    this.onlineRealtimeConnected = false;
     this.onlineSeq = 0;
     this.lastAppliedSeq = 0;
     this.lastSnapshotHostUid = '';
     this.lastSnapshotElapsed = -1;
+    this.lastElapsedAdvanceWallMs = 0;
     this.staleSnapshotStreak = 0;
     this.state = 'TITLE_MENU';
     this.speed = 1;
@@ -1372,17 +1502,17 @@ export class WorldWarEngine {
     }
     this.lastAppliedSeq = snapshot.seq;
 
+    const nowWall = Date.now();
     const snapElapsed = Math.max(0, Number(snapshot.elapsedSeconds) || 0);
-    const hostClockStalled =
-      !hostChanged &&
-      this.lastSnapshotElapsed >= 0 &&
-      snapElapsed <= this.lastSnapshotElapsed;
-    if (hostClockStalled) {
-      this.staleSnapshotStreak += 1;
-    } else {
+    if (hostChanged || this.lastSnapshotElapsed < 0 || snapElapsed > this.lastSnapshotElapsed) {
       this.staleSnapshotStreak = 0;
       this.lastSnapshotElapsed = snapElapsed;
+      this.lastElapsedAdvanceWallMs = nowWall;
       this.elapsedSeconds = snapElapsed;
+    } else if (nowWall - this.lastElapsedAdvanceWallMs > 2400) {
+      // Only treat host as stalled if wall clock passes >2.4s without elapsedSeconds advancing
+      // (180ms WebRTC snapshots naturally share the same integer second briefly)
+      this.staleSnapshotStreak += 1;
     }
     // If an older host client is frozen (e.g. backgrounded tab before refresh),
     // skip overwriting advancing local resources so gold never rubber-bands forever.
@@ -1546,14 +1676,28 @@ export class WorldWarEngine {
 
     if (!ignoreFrozenResources) {
       // Prune remote squads/shells that already finished on the host
-      this.squads = this.squads.filter((sq) => sq.id > 0 || incomingSquadIds.has(sq.id));
-      this.shells = this.shells.filter((sh) => sh.id > 0 || incomingShellIds.has(sh.id));
+      // (Keep freshly arrived WebRTC units with progress < 0.25 so instant events never flicker out)
+      this.squads = this.squads.filter(
+        (sq) =>
+          sq.id > 0 ||
+          incomingSquadIds.has(sq.id) ||
+          (this.onlineRealtimeConnected && sq.progress < 0.25)
+      );
+      this.shells = this.shells.filter(
+        (sh) =>
+          sh.id > 0 ||
+          incomingShellIds.has(sh.id) ||
+          (this.onlineRealtimeConnected && sh.progress < 0.25)
+      );
     }
 
     if (mapChanged) {
       this.markMapDirty();
     }
-    this.emitHud(true);
+    // On high-frequency WebRTC snapshots, let the regular 160ms loop emit HUD smoothly
+    if (!this.onlineRealtimeConnected || mapChanged) {
+      this.emitHud(true);
+    }
   }
 
   private emitOnlineAction(
@@ -1706,7 +1850,7 @@ export class WorldWarEngine {
           rel.opinion = Math.max(-100, rel.opinion - 35);
           this.markMapDirty();
         }
-        this.shells.push({
+        const artShell: ArtilleryShell = {
           id: this.nextId++,
           ownerId: actorId,
           startX: originDef.x,
@@ -1717,7 +1861,9 @@ export class WorldWarEngine {
           progress: 0,
           duration: 0.7,
           damage: 10 + actor.tech.attackLv * 2,
-        });
+        };
+        this.shells.push(artShell);
+        this.emitRealtimeShell(artShell);
         break;
       }
       case 'nuke': {
@@ -1749,7 +1895,7 @@ export class WorldWarEngine {
         rel.opinion = -100;
         this.nukeThreat += 35;
         this.defcon = Math.max(1, this.defcon - 1) as 1 | 2 | 3 | 4 | 5;
-        this.shells.push({
+        const nukeShell: ArtilleryShell = {
           id: this.nextId++,
           ownerId: actorId,
           startX: originDef.x,
@@ -1761,7 +1907,9 @@ export class WorldWarEngine {
           duration: 1.45,
           damage: 9999,
           kind: 'nuke',
-        });
+        };
+        this.shells.push(nukeShell);
+        this.emitRealtimeShell(nukeShell);
         this.pushNews(
           `${this.getNationName(actorId)}が${this.getNationName(p.ownerId)}へ${SCENARIOS[this.scenario].nukeLabel}を発射！`,
           'war'
@@ -2170,7 +2318,7 @@ export class WorldWarEngine {
     const eventSpeedMult = this.activeEvent?.speedMult ?? 1;
     const pxPerSec = (90 + speedTech * 18) * (ownerTrait.speedMult ?? 1) * eventSpeedMult;
 
-    this.squads.push({
+    const newSquad: MarchingSquad = {
       id: this.nextId++,
       ownerId,
       fromId,
@@ -2183,7 +2331,9 @@ export class WorldWarEngine {
       endX: dstDef.x,
       endY: dstDef.y,
       isReinforce: isFriendly,
-    });
+    };
+    this.squads.push(newSquad);
+    this.emitRealtimeSquad(newSquad);
 
     if (ownerId === this.playerNationId) {
       this.sound.playMarch();
@@ -2379,7 +2529,7 @@ export class WorldWarEngine {
       this.sound.playWarHorn();
     }
 
-    this.shells.push({
+    const artShell: ArtilleryShell = {
       id: this.nextId++,
       ownerId: this.playerNationId,
       startX: originDef.x,
@@ -2390,7 +2540,9 @@ export class WorldWarEngine {
       progress: 0,
       duration: 0.7,
       damage: 10 + n.tech.attackLv * 2,
-    });
+    };
+    this.shells.push(artShell);
+    this.emitRealtimeShell(artShell);
     this.sound.playBoom(0.8);
     this.emitOnlineAction('artillery', { provinceId: p.id });
     this.emitHud(true);
@@ -2440,7 +2592,7 @@ export class WorldWarEngine {
       oRel.opinion = Math.max(-100, oRel.opinion - (oRel.status === 'alliance' ? 18 : 24));
     }
 
-    this.shells.push({
+    const nukeShell: ArtilleryShell = {
       id: this.nextId++,
       ownerId: this.playerNationId,
       startX: originDef.x,
@@ -2452,7 +2604,9 @@ export class WorldWarEngine {
       duration: 1.45,
       damage: 9999,
       kind: 'nuke',
-    });
+    };
+    this.shells.push(nukeShell);
+    this.emitRealtimeShell(nukeShell);
 
     const scen = SCENARIOS[this.scenario];
     this.spawnBubble(originDef.id, pickLine(BUBBLE_LINES.nukeLaunch), { icon: 'fire', tone: 'war', duration: 3.6 });
@@ -2513,7 +2667,7 @@ export class WorldWarEngine {
     if (!originProv) return;
     const originDef = PROVINCE_MAP[originProv.id];
 
-    this.shells.push({
+    const retaliateShell: ArtilleryShell = {
       id: this.nextId++,
       ownerId: retaliatorId,
       startX: originDef.x,
@@ -2525,7 +2679,9 @@ export class WorldWarEngine {
       duration: 2.35,
       damage: 9999,
       kind: 'nuke',
-    });
+    };
+    this.shells.push(retaliateShell);
+    this.emitRealtimeShell(retaliateShell);
 
     this.incomingNukeAlert = `警告：${this.getNationName(retaliatorId)}が${targetDef.name}へ報復発射！`;
     this.spawnBubble(originProv.id, pickLine(BUBBLE_LINES.nukeRetaliate), { icon: 'skull', tone: 'war', duration: 4.0 });
@@ -3464,11 +3620,12 @@ export class WorldWarEngine {
     return p.area >= 680 || MAJOR_POWERS.has(p.id);
   }
 
-  // Baked EXACTLY ONCE at boot: ocean sphere, graticule, bathymetry halo, shadow, parchment land
-  private bakeStaticTerrain(): void {
+  // Draws ocean sphere, graticule, bathymetry halo, shadow, and parchment land onto the given cache context
+  private drawStaticTerrainOnto(tctx: CanvasRenderingContext2D): void {
     const s = this.cacheScale;
-    const tctx = this.terrainCacheCtx;
     tctx.setTransform(s, 0, 0, s, 0, 0);
+    tctx.globalAlpha = 1;
+    tctx.globalCompositeOperation = 'source-over';
     tctx.clearRect(0, 0, MAP_WIDTH, MAP_HEIGHT);
     tctx.lineJoin = 'round';
     tctx.lineCap = 'round';
@@ -3528,16 +3685,21 @@ export class WorldWarEngine {
     tctx.stroke(this.spherePath);
   }
 
-  // Re-composite owner tints & diplomatic borders only when ownership or player relations change
+  private bakeStaticTerrain(): void {
+    this.drawStaticTerrainOnto(this.terrainCacheCtx);
+  }
+
+  // Re-composite static terrain, owner tints & diplomatic borders directly onto worldMapCanvas
+  // so a browser-evicted terrainCacheCanvas can never leave the map dark/transparent.
   private bakeWorldMap(now: number): void {
     if (Object.keys(this.provinces).length === 0) return;
     const s = this.cacheScale;
     const wctx = this.worldMapCtx;
-    wctx.setTransform(1, 0, 0, 1, 0, 0);
-    wctx.clearRect(0, 0, this.worldMapCanvas.width, this.worldMapCanvas.height);
-    wctx.drawImage(this.terrainCacheCanvas, 0, 0);
+    this.drawStaticTerrainOnto(wctx);
 
     wctx.setTransform(s, 0, 0, s, 0, 0);
+    wctx.globalAlpha = 1;
+    wctx.globalCompositeOperation = 'source-over';
     wctx.lineJoin = 'round';
     wctx.lineCap = 'round';
 
@@ -3584,6 +3746,8 @@ export class WorldWarEngine {
     }
 
     ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-over';
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'medium';
     ctx.lineJoin = 'round';

@@ -58,6 +58,11 @@ import {
   subscribeRoomPlayers,
   subscribeRoomState,
 } from './game/onlineService';
+import {
+  GuestRtcClient,
+  HostRtcMesh,
+  makeHostPeerId,
+} from './game/onlineRtc';
 import type {
   OnlinePlayerDoc,
   OnlineRoomDoc,
@@ -104,6 +109,8 @@ export default function App() {
   const processedActionIdsRef = useRef<Set<string>>(new Set());
   const onlinePlayersRef = useRef<OnlinePlayerDoc[]>([]);
   const onlineRoomRef = useRef<OnlineRoomDoc | null>(null);
+  const hostRtcRef = useRef<HostRtcMesh | null>(null);
+  const guestRtcRef = useRef<GuestRtcClient | null>(null);
 
   const handleSave = (slot?: number) => {
     if (typeof slot !== 'number' && hud && hud.activeSaveSlot === null) {
@@ -186,6 +193,10 @@ export default function App() {
     setOnlineRoom(null);
     setOnlinePlayers([]);
     processedActionIdsRef.current.clear();
+    hostRtcRef.current?.destroy();
+    hostRtcRef.current = null;
+    guestRtcRef.current?.destroy();
+    guestRtcRef.current = null;
     engineRef.current?.exitOnlineMode();
     if (current) {
       if (wasHost && othersActive === 0) {
@@ -220,7 +231,7 @@ export default function App() {
       matchId: session.matchId,
       players: session.players,
       onLocalAction: (action) => {
-        void submitOnlineAction(session.roomId, {
+        const sentRealtime = guestRtcRef.current?.sendAction({
           nationId: action.nationId,
           matchId: session.matchId,
           type: action.type,
@@ -229,9 +240,29 @@ export default function App() {
           subType: action.subType,
           ratio: action.ratio,
         });
+        if (!sentRealtime) {
+          void submitOnlineAction(session.roomId, {
+            nationId: action.nationId,
+            matchId: session.matchId,
+            type: action.type,
+            provinceId: action.provinceId,
+            targetId: action.targetId,
+            subType: action.subType,
+            ratio: action.ratio,
+          });
+        }
       },
       onMatchFinished: (winnerNationId, elapsedSeconds) => {
         void finishRoomMatch(session.roomId, winnerNationId, elapsedSeconds);
+      },
+      onRealtimeEvent: (ev) => {
+        const mesh = hostRtcRef.current;
+        if (!mesh || mesh.connectedCount === 0) return;
+        if (ev.kind === 'squad') {
+          mesh.broadcast({ t: 'squad', d: ev.data });
+        } else {
+          mesh.broadcast({ t: 'shell', d: ev.data });
+        }
       },
     });
   };
@@ -299,34 +330,113 @@ export default function App() {
     }
 
     if (isHost) {
-      let lastPushAt = 0;
-      const pushSnapshot = () => {
+      let lastDbPushAt = 0;
+      const pushDbSnapshot = () => {
         const cur = engineRef.current;
         if (!cur) return;
-        lastPushAt = Date.now();
+        lastDbPushAt = Date.now();
         const snap = cur.exportOnlineSnapshot();
         void publishWorldSnapshot(roomId, { ...snap, hostUid: authUser.uid });
       };
-      const pushSnapshotSoon = () => {
-        if (Date.now() - lastPushAt >= 450) {
-          pushSnapshot();
+      const pushRtcSnapshot = () => {
+        const mesh = hostRtcRef.current;
+        const cur = engineRef.current;
+        if (!mesh || !cur || mesh.connectedCount === 0) return;
+        const snap = cur.exportOnlineSnapshot();
+        mesh.broadcast({ t: 'state', d: { ...snap, hostUid: authUser.uid } });
+      };
+      const pushFallbackSoon = () => {
+        const mesh = hostRtcRef.current;
+        if (mesh && mesh.connectedCount > 0) {
+          pushRtcSnapshot();
+          return;
+        }
+        if (Date.now() - lastDbPushAt >= 450) {
+          pushDbSnapshot();
         }
       };
-      pushSnapshot();
-      const snapTimer = window.setInterval(pushSnapshot, 1500);
+
+      const hostPeerId = makeHostPeerId(roomId, matchId, authUser.uid);
+      const mesh = new HostRtcMesh({
+        hostPeerId,
+        onPeerCountChange: (count) => {
+          engineRef.current?.setOnlineRealtimeConnected(count > 0);
+        },
+        onAction: (action) => {
+          const cur = engineRef.current;
+          if (!cur) return;
+          cur.applyRemoteAction({
+            id: `rtc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            uid: '',
+            nationId: action.nationId,
+            matchId: action.matchId,
+            type: action.type,
+            provinceId: action.provinceId,
+            targetId: action.targetId,
+            subType: action.subType,
+            ratio: action.ratio,
+          });
+          if (action.type === 'sendSquad' || action.type === 'artillery' || action.type === 'nuke') {
+            pushRtcSnapshot();
+          }
+        },
+        onGuestJoined: () => {
+          pushRtcSnapshot();
+        },
+      });
+      hostRtcRef.current = mesh;
+
+      pushDbSnapshot();
+      // Fast 180ms WebRTC state broadcast (~5.5Hz, free & near-zero latency)
+      const rtcTimer = window.setInterval(pushRtcSnapshot, 180);
+      // Firestore backup snapshot: every 8s when P2P active (saves free quota), else every 1.5s fallback
+      const snapTimer = window.setInterval(() => {
+        const hasP2p = (hostRtcRef.current?.connectedCount ?? 0) > 0;
+        if (hasP2p && Date.now() - lastDbPushAt < 8000) return;
+        pushDbSnapshot();
+      }, 1500);
       const unsubActions = subscribeRoomActions(roomId, matchId, (action) => {
         if (processedActionIdsRef.current.has(action.id)) return;
         processedActionIdsRef.current.add(action.id);
         engineRef.current?.applyRemoteAction(action);
         if (action.type === 'sendSquad' || action.type === 'artillery' || action.type === 'nuke') {
-          pushSnapshotSoon();
+          pushFallbackSoon();
         }
         void deleteProcessedAction(roomId, action.id);
       });
       return () => {
+        window.clearInterval(rtcTimer);
         window.clearInterval(snapTimer);
         unsubActions();
+        mesh.destroy();
+        if (hostRtcRef.current === mesh) hostRtcRef.current = null;
+        engineRef.current?.setOnlineRealtimeConnected(false);
       };
+    }
+
+    const hostUid = onlineRoom?.hostUid;
+    let client: GuestRtcClient | null = null;
+    if (hostUid && hostUid !== authUser.uid) {
+      const hostPeerId = makeHostPeerId(roomId, matchId, hostUid);
+      client = new GuestRtcClient({
+        hostPeerId,
+        myUid: authUser.uid,
+        onConnectedChange: (connected) => {
+          engineRef.current?.setOnlineRealtimeConnected(connected);
+        },
+        onPacket: (pkt) => {
+          const cur = engineRef.current;
+          if (!cur) return;
+          if (pkt.t === 'squad') {
+            cur.applyRealtimeSquad(pkt.d);
+          } else if (pkt.t === 'shell') {
+            cur.applyRealtimeShell(pkt.d);
+          } else if (pkt.t === 'state') {
+            cur.applyOnlineSnapshot(pkt.d);
+          }
+        },
+      });
+      guestRtcRef.current = client;
     }
 
     const unsubState = subscribeRoomState(roomId, (snap) => {
@@ -345,8 +455,19 @@ export default function App() {
     return () => {
       unsubState();
       window.clearInterval(hostCheck);
+      if (client) {
+        client.destroy();
+        if (guestRtcRef.current === client) guestRtcRef.current = null;
+      }
+      engineRef.current?.setOnlineRealtimeConnected(false);
     };
-  }, [onlineSession?.roomId, onlineSession?.matchId, onlineSession?.isHost, authUser]);
+  }, [
+    onlineSession?.roomId,
+    onlineSession?.matchId,
+    onlineSession?.isHost,
+    onlineSession?.isHost ? 'self' : onlineRoom?.hostUid ?? '',
+    authUser,
+  ]);
 
   // Automatically switch to Diplomacy when selecting a foreign country
   useEffect(() => {
