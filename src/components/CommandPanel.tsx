@@ -15,7 +15,7 @@ import {
 import { COSTS, type WorldWarEngine } from '../game/engine';
 import { POWER_TIER_LABEL, SCENARIOS, getDisplayedAccessory, getNationTrait } from '../game/gameContent';
 import type { CommandTab, DiplomaticStatus, HudSnapshot } from '../game/types';
-import { NATION_MAP, PERSONALITY_LABEL, PROVINCE_MAP } from '../game/worldData';
+import { NATION_MAP, PERSONALITY_LABEL, PROVINCE_MAP, getAreaCapBonus } from '../game/worldData';
 import { CountryBallIcon } from './CountryBallIcon';
 
 interface CommandPanelProps {
@@ -44,7 +44,9 @@ export function CommandPanel({ hud, activeTab, onChangeTab, engineRef }: Command
   const gold = hud.playerGold;
   const food = hud.playerFood;
   const ownerTrait = hud.selectedOwnerTrait ?? (prov ? getNationTrait(prov.ownerId) : null);
-  const provCap = prov ? Math.round((26 + prov.agriLv * 18) * (ownerTrait?.capMult ?? 1)) : 0;
+  const provCap = prov
+    ? Math.round((26 + prov.agriLv * 18 + getAreaCapBonus(provDef?.area ?? 0)) * (ownerTrait?.capMult ?? 1))
+    : 0;
   const ownerDisplayName = hud.selectedOwnerDisplayName ?? ownerDef?.name ?? '';
   const scen = SCENARIOS[hud.scenario];
   const hasAllies = hud.activeNations.some((n) => n.status === 'alliance' && !n.eliminated);

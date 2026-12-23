@@ -69,6 +69,9 @@ import {
   PROVINCE_MAP,
   PROVINCES,
   SPHERE_PATH_STR,
+  getAreaCapBonus,
+  getAreaDefenseMult,
+  getAreaRegenMult,
   projectLonLat,
 } from './worldData';
 
@@ -794,7 +797,7 @@ export class WorldWarEngine {
       const trait = getNationTrait(ownerId);
       const boost = scen.startBoosts[ownerId];
       const isHomeland = p.id === ownerId;
-      const areaFactor = Math.min(8, Math.floor(Math.sqrt(p.area) * 0.12));
+      const areaFactor = Math.min(24, Math.floor(Math.sqrt(p.area) * 0.15));
 
       const baseTroops = isPlayer
         ? 28
@@ -1815,8 +1818,7 @@ export class WorldWarEngine {
         const p = this.provinces[action.provinceId];
         if (!p || p.ownerId !== actorId) return;
         if (actor.gold < COSTS.recruit || actor.food < COSTS.recruitFood) return;
-        const trait = getNationTrait(actorId);
-        const cap = Math.round((26 + p.agriLv * 18) * (trait.capMult ?? 1));
+        const cap = this.getProvinceCap(p);
         if (p.troops >= cap) return;
         actor.gold -= COSTS.recruit;
         actor.food -= COSTS.recruitFood;
@@ -2776,8 +2778,7 @@ export class WorldWarEngine {
     const n = this.nations[this.playerNationId];
     if (!p || p.ownerId !== this.playerNationId) return;
     if (n.gold < COSTS.recruit || n.food < COSTS.recruitFood) return;
-    const trait = getNationTrait(p.ownerId);
-    const cap = Math.round((26 + p.agriLv * 18) * (trait.capMult ?? 1));
+    const cap = this.getProvinceCap(p);
     if (p.troops >= cap) return;
     n.gold -= COSTS.recruit;
     n.food -= COSTS.recruitFood;
@@ -3394,11 +3395,21 @@ export class WorldWarEngine {
       n.food += (1.6 + p.agriLv * 2.0) * moraleMult * aiBonus * (trait.foodMult ?? 1) * evFood * dt;
 
       const foodSupply = n.food > 8 ? 1 : 0.35;
-      const cap = Math.round((26 + p.agriLv * 18) * (trait.capMult ?? 1));
+      const area = PROVINCE_MAP[p.id]?.area ?? 0;
+      const cap = this.getProvinceCap(p);
       if (p.troops < cap) {
         p.troops = Math.min(
           cap,
-          p.troops + (0.45 + p.factoryLv * 0.38) * foodSupply * moraleMult * aiBonus * capBonus * (trait.regenMult ?? 1) * evRegen * dt
+          p.troops +
+            (0.45 + p.factoryLv * 0.38) *
+              foodSupply *
+              moraleMult *
+              aiBonus *
+              capBonus *
+              (trait.regenMult ?? 1) *
+              getAreaRegenMult(area) *
+              evRegen *
+              dt
         );
       }
       n.food = Math.max(0, n.food - p.troops * 0.036 * dt);
@@ -3734,17 +3745,10 @@ export class WorldWarEngine {
     }
 
     const atkNation = this.nations[sq.ownerId];
-    const defNation = this.nations[dst.ownerId];
     const atkTrait = getNationTrait(sq.ownerId);
-    const defTrait = getNationTrait(dst.ownerId);
     const atkPower =
       sq.troops * (1 + (atkNation.tech.attackLv - 1) * 0.13) * (atkTrait.attackMult ?? 1);
-    const defMult =
-      (1 + (defNation.tech.defenseLv - 1) * 0.1) *
-      (1 + dst.fortLv * 0.18) *
-      (dst.isCapital ? 1.12 : 1) *
-      (defTrait.defenseMult ?? 1) *
-      (0.8 + (dst.morale / 100) * 0.3);
+    const defMult = this.getProvinceDefMult(dst);
     const defPower = dst.troops * defMult;
 
     dst.hitFlash = 1;
@@ -3903,10 +3907,10 @@ export class WorldWarEngine {
       }
     }
 
-    // Recruitment (full +12 on Normal/Hard, faster on Hard)
+    // Recruitment (full +12 on Normal/Hard, faster on Hard) — includes trait & landmass cap
     const recruitGold = isHard ? COSTS.recruit + 10 : 85;
     if (n.gold >= recruitGold && n.food >= COSTS.recruitFood + 5) {
-      const cap = 26 + targetProv.agriLv * 18;
+      const cap = this.getProvinceCap(targetProv);
       if (targetProv.troops < cap - 6) {
         n.gold -= COSTS.recruit;
         n.food -= COSTS.recruitFood;
@@ -3917,7 +3921,7 @@ export class WorldWarEngine {
     // Military expansion (more decisive & higher squad cap on Hard)
     const squadCap = isHard ? 72 : isNormal ? 54 : 44;
     if (this.squads.length > squadCap) return;
-    const threshold = isHard
+    const baseThreshold = isHard
       ? def.personality === 'aggressive'
         ? 14
         : 18
@@ -3948,8 +3952,11 @@ export class WorldWarEngine {
       }
     }
 
+    const atkTrait = getNationTrait(n.id);
+    const atkMult = (1 + (n.tech.attackLv - 1) * 0.13) * (atkTrait.attackMult ?? 1);
+    const isSingleProvince = owned.length === 1;
+
     for (const p of owned) {
-      if (p.troops < threshold) continue;
       const pDef = PROVINCE_MAP[p.id];
       const candidates = pDef.neighbors
         .map((id) => this.provinces[id])
@@ -3960,24 +3967,65 @@ export class WorldWarEngine {
         });
 
       if (candidates.length === 0) continue;
+
+      // Single-province nations with many hostile/neutral borders keep a stronger home garrison
+      const crowdedBorder = isSingleProvince && candidates.length >= 5;
+      const threshold = baseThreshold + (crowdedBorder ? 12 : isSingleProvince && candidates.length >= 3 ? 6 : 0);
+      if (p.troops < threshold) continue;
+
+      const sendRatio = isSingleProvince
+        ? crowdedBorder
+          ? 0.36
+          : 0.44
+        : isHard
+        ? 0.62
+        : 0.54;
+      const sendCount = Math.floor(p.troops * sendRatio);
+      if (sendCount < 2) continue;
+
       candidates.sort((a, b) => {
         const relA = this.getRelation(n.id, a.ownerId).status === 'war' ? 0.72 : 1;
         const relB = this.getRelation(n.id, b.ownerId).status === 'war' ? 0.72 : 1;
-        return a.troops * relA - b.troops * relB;
+        const effA = a.troops * this.getProvinceDefMult(a) * relA;
+        const effB = b.troops * this.getProvinceDefMult(b) * relB;
+        return effA - effB;
       });
       const pick = candidates[0];
       const advantage = isHard
         ? def.personality === 'aggressive'
-          ? 1.02
-          : 1.18
+          ? 0.98
+          : 1.08
         : def.personality === 'aggressive'
-        ? 1.12
-        : 1.38;
-      if (p.troops > pick.troops * advantage) {
-        this.trySendSquad(p.id, pick.id, isHard ? 0.62 : 0.54);
+        ? 1.05
+        : 1.18;
+
+      const pickDefPower = pick.troops * this.getProvinceDefMult(pick);
+      const myAttackPower = sendCount * atkMult;
+      if (myAttackPower > pickDefPower * advantage) {
+        this.trySendSquad(p.id, pick.id, sendRatio);
         break;
       }
     }
+  }
+
+  private getProvinceCap(p: ProvinceState): number {
+    const trait = getNationTrait(p.ownerId);
+    const area = PROVINCE_MAP[p.id]?.area ?? 0;
+    return Math.round((26 + p.agriLv * 18 + getAreaCapBonus(area)) * (trait.capMult ?? 1));
+  }
+
+  private getProvinceDefMult(prov: ProvinceState): number {
+    const defNation = this.nations[prov.ownerId];
+    const defTrait = getNationTrait(prov.ownerId);
+    const area = PROVINCE_MAP[prov.id]?.area ?? 0;
+    return (
+      (1 + ((defNation?.tech.defenseLv ?? 1) - 1) * 0.1) *
+      (1 + prov.fortLv * 0.18) *
+      (prov.isCapital ? 1.12 : 1) *
+      (defTrait.defenseMult ?? 1) *
+      getAreaDefenseMult(area) *
+      (0.8 + (prov.morale / 100) * 0.3)
+    );
   }
 
   private recordVictoryAchievements(reason: 'conquest' | 'coalition'): void {
@@ -5002,11 +5050,18 @@ export class WorldWarEngine {
       if (p.ownerId === this.playerNationId) {
         const moraleMult = 0.72 + (p.morale / 100) * 0.45;
         const capBonus = p.isCapital ? 1.18 : 1;
+        const area = PROVINCE_MAP[p.id]?.area ?? 0;
         goldRate += (1.9 + p.economyLv * 1.7) * moraleMult * capBonus * (playerTrait.goldMult ?? 1) * evGold;
         foodRate += (1.6 + p.agriLv * 2.0) * moraleMult * (playerTrait.foodMult ?? 1) * evFood;
-        troopRate += (0.45 + p.factoryLv * 0.38) * moraleMult * capBonus * (playerTrait.regenMult ?? 1) * evRegen;
+        troopRate +=
+          (0.45 + p.factoryLv * 0.38) *
+          moraleMult *
+          capBonus *
+          (playerTrait.regenMult ?? 1) *
+          getAreaRegenMult(area) *
+          evRegen;
         totalTroops += p.troops;
-        troopCap += Math.round((26 + p.agriLv * 18) * (playerTrait.capMult ?? 1));
+        troopCap += this.getProvinceCap(p);
         playerProvs += 1;
       } else if (this.getRelation(this.playerNationId, p.ownerId).status === 'alliance') {
         alliedProvs += 1;

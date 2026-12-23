@@ -382,3 +382,17 @@ export function projectLonLat(lon: number, lat: number): [number, number] {
   const pt = projection([lon, lat]);
   return pt ? [pt[0], pt[1]] : [MAP_WIDTH / 2, MAP_HEIGHT / 2];
 }
+
+// Landmass-based strategic depth bonuses so vast countries (Russia, USA, China, Canada, Brazil, Australia)
+// are not instantly erased as single provinces despite having many borders.
+export function getAreaCapBonus(area: number): number {
+  return Math.min(55, Math.round(Math.max(0, Math.sqrt(Math.max(0, area)) - 25) * 0.55));
+}
+
+export function getAreaRegenMult(area: number): number {
+  return 1 + Math.min(0.45, Math.max(0, Math.sqrt(Math.max(0, area)) - 30) * 0.0032);
+}
+
+export function getAreaDefenseMult(area: number): number {
+  return 1 + Math.min(0.32, Math.max(0, Math.sqrt(Math.max(0, area)) - 45) * 0.0025);
+}
