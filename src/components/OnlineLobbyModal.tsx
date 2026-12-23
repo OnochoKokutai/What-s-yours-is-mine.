@@ -5,6 +5,7 @@ import {
   Globe,
   LogIn,
   LogOut,
+  Mail,
   Play,
   RefreshCw,
   Shield,
@@ -19,7 +20,13 @@ import {
   getDisplayedAccessory,
   getNationTrait,
 } from '../game/gameContent';
-import { signInWithGoogle, signOutUser } from '../game/firebase';
+import {
+  resetPasswordByEmail,
+  signInWithEmail,
+  signInWithGoogle,
+  signOutUser,
+  signUpWithEmail,
+} from '../game/firebase';
 import {
   claimRoomHost,
   countActiveOtherPlayers,
@@ -97,6 +104,10 @@ export function OnlineLobbyModal({
   const [chosenNationId, setChosenNationId] = useState<string>('392');
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [infoMsg, setInfoMsg] = useState<string | null>(null);
+  const [emailMode, setEmailMode] = useState<'login' | 'signup'>('login');
+  const [emailInput, setEmailInput] = useState('');
+  const [passwordInput, setPasswordInput] = useState('');
   const [joinedMatchEntered, setJoinedMatchEntered] = useState<string | null>(null);
   const autoPickedRoomRef = useRef<ServerRoomId | null>(null);
 
@@ -263,22 +274,100 @@ export function OnlineLobbyModal({
     }
   }, [roomDoc, myPlayer, user, activePlayers, joinedMatchEntered, onEnterOnlineGame]);
 
-  const handleLogin = async () => {
+  const formatAuthError = (err: unknown): string => {
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code ?? '')
+        : '';
+    const msg = err instanceof Error ? err.message : '';
+    const combined = `${code} ${msg}`;
+    if (combined.includes('unauthorized-domain')) {
+      return 'このドメインがFirebaseの認証許可ドメインに未登録です。FirebaseコンソールのAuthentication → 設定 → 承認済みドメインに追加してください。';
+    }
+    if (combined.includes('operation-not-allowed')) {
+      return 'メール／パスワード認証がFirebase側でまだ有効化されていません。FirebaseコンソールのAuthentication → Sign-in methodで「メール／パスワード」を有効化してください。';
+    }
+    if (combined.includes('email-already-in-use')) {
+      return 'このメールアドレスはすでに登録されています。「ログイン」タブから入ってください。';
+    }
+    if (combined.includes('weak-password')) {
+      return 'パスワードは6文字以上にしてください。';
+    }
+    if (combined.includes('invalid-email')) {
+      return '正しいメールアドレスを入力してください。';
+    }
+    if (
+      combined.includes('invalid-credential') ||
+      combined.includes('wrong-password') ||
+      combined.includes('user-not-found')
+    ) {
+      return 'メールアドレスまたはパスワードが正しくありません。初めての方は「新規登録」タブから作成してください。';
+    }
+    if (combined.includes('too-many-requests')) {
+      return '試行回数が多いため一時的に制限されています。少し待ってからお試しください。';
+    }
+    if (combined.includes('popup-closed-by-user')) {
+      return 'ログインがキャンセルされました。';
+    }
+    return 'ログインに失敗しました。入力内容とポップアップ許可をご確認のうえ再試行してください。';
+  };
+
+  const handleGoogleLogin = async () => {
     setBusy(true);
     setErrorMsg(null);
+    setInfoMsg(null);
     try {
       await signInWithGoogle();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      if (msg.includes('unauthorized-domain')) {
-        setErrorMsg(
-          'このドメインがFirebaseの認証許可ドメインに未登録です。FirebaseコンソールのAuthentication → 設定 → 承認済みドメインに追加してください。'
-        );
-      } else if (msg.includes('popup-closed-by-user')) {
-        setErrorMsg('ログインがキャンセルされました。');
+      setErrorMsg(formatAuthError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleEmailAuth = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmedEmail = emailInput.trim();
+    if (!trimmedEmail || !passwordInput) {
+      setErrorMsg('メールアドレスとパスワードを入力してください。');
+      return;
+    }
+    if (emailMode === 'signup' && passwordInput.length < 6) {
+      setErrorMsg('パスワードは6文字以上にしてください。');
+      return;
+    }
+    setBusy(true);
+    setErrorMsg(null);
+    setInfoMsg(null);
+    try {
+      if (emailMode === 'signup') {
+        const defaultName = nickname !== 'プレイヤー' ? nickname : trimmedEmail.split('@')[0];
+        await signUpWithEmail(trimmedEmail, passwordInput, defaultName);
       } else {
-        setErrorMsg('Googleログインに失敗しました。ポップアップ許可をご確認のうえ再試行してください。');
+        await signInWithEmail(trimmedEmail, passwordInput);
       }
+      setPasswordInput('');
+    } catch (err) {
+      setErrorMsg(formatAuthError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handlePasswordReset = async () => {
+    const trimmedEmail = emailInput.trim();
+    if (!trimmedEmail) {
+      setErrorMsg('パスワード再設定用のメールアドレスを入力してから押してください。');
+      return;
+    }
+    setBusy(true);
+    setErrorMsg(null);
+    setInfoMsg(null);
+    try {
+      await resetPasswordByEmail(trimmedEmail);
+      setInfoMsg('パスワード再設定用のメールを送信しました。受信トレイ（迷惑メール含む）を確認してください。');
+    } catch (err) {
+      setErrorMsg(formatAuthError(err));
     } finally {
       setBusy(false);
     }
@@ -590,27 +679,132 @@ export function OnlineLobbyModal({
           {!authReady ? (
             <div className="py-12 text-center text-xs text-slate-400">接続状態を確認中...</div>
           ) : !user ? (
-            <div className="max-w-md mx-auto py-8 text-center space-y-4">
-              <div className="w-14 h-14 mx-auto rounded-2xl bg-sky-500/15 border border-sky-400/35 flex items-center justify-center">
-                <Globe className="w-7 h-7 text-sky-300" />
+            <div className="max-w-md mx-auto py-4 text-center space-y-4">
+              <div className="w-12 h-12 mx-auto rounded-2xl bg-sky-500/15 border border-sky-400/35 flex items-center justify-center">
+                <Globe className="w-6 h-6 text-sky-300" />
               </div>
               <div>
                 <h3 className="text-base font-bold text-slate-100">オンライン対戦にログイン</h3>
-                <p className="text-xs text-slate-400 mt-1.5 leading-relaxed">
+                <p className="text-xs text-slate-400 mt-1 leading-relaxed">
                   5つのサーバー部屋に入って他のプレイヤーと同じ世界地図で戦えます。
                   <br />
                   1人プレイは今まで通りログインなしで遊べます。
                 </p>
               </div>
+
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => void handleLogin()}
-                className="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-slate-950 font-semibold text-sm transition-colors"
+                onClick={() => void handleGoogleLogin()}
+                className="w-full inline-flex items-center justify-center gap-2 px-6 py-2.5 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-slate-950 font-semibold text-sm transition-colors"
               >
                 <LogIn className="w-4 h-4" />
                 <span>{busy ? 'ログイン中...' : 'Googleでログインして入る'}</span>
               </button>
+
+              <div className="flex items-center gap-3 text-[11px] text-slate-500">
+                <div className="flex-1 h-px bg-white/10" />
+                <span>または Outlook などのメールで</span>
+                <div className="flex-1 h-px bg-white/10" />
+              </div>
+
+              <form
+                onSubmit={(e) => void handleEmailAuth(e)}
+                className="text-left space-y-3 p-4 rounded-xl bg-slate-900/70 border border-white/10"
+              >
+                <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-slate-950/70 border border-white/5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEmailMode('login');
+                      setErrorMsg(null);
+                      setInfoMsg(null);
+                    }}
+                    className={`py-1.5 text-xs font-semibold rounded-md transition-colors ${
+                      emailMode === 'login'
+                        ? 'bg-slate-200 text-slate-950'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    ログイン
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEmailMode('signup');
+                      setErrorMsg(null);
+                      setInfoMsg(null);
+                    }}
+                    className={`py-1.5 text-xs font-semibold rounded-md transition-colors ${
+                      emailMode === 'signup'
+                        ? 'bg-slate-200 text-slate-950'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    新規登録
+                  </button>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    メールアドレス（Outlook / Hotmail など可）
+                  </label>
+                  <input
+                    type="email"
+                    value={emailInput}
+                    onChange={(e) => setEmailInput(e.target.value)}
+                    placeholder="example@outlook.jp"
+                    autoComplete="email"
+                    className="w-full px-3 py-2 rounded-lg bg-slate-950/80 border border-white/15 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-400"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    パスワード（6文字以上）
+                  </label>
+                  <input
+                    type="password"
+                    value={passwordInput}
+                    onChange={(e) => setPasswordInput(e.target.value)}
+                    placeholder="••••••••"
+                    autoComplete={emailMode === 'signup' ? 'new-password' : 'current-password'}
+                    className="w-full px-3 py-2 rounded-lg bg-slate-950/80 border border-white/15 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-400"
+                  />
+                </div>
+
+                {infoMsg ? (
+                  <p className="text-[11px] text-emerald-300 bg-emerald-500/10 border border-emerald-400/30 rounded-lg px-2.5 py-1.5 leading-snug">
+                    {infoMsg}
+                  </p>
+                ) : null}
+
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-slate-100 hover:bg-white disabled:opacity-50 text-slate-950 font-semibold text-xs transition-colors"
+                >
+                  <Mail className="w-4 h-4" />
+                  <span>
+                    {busy
+                      ? '処理中...'
+                      : emailMode === 'signup'
+                      ? 'アカウントを作成して入る'
+                      : 'メールでログインして入る'}
+                  </span>
+                </button>
+
+                {emailMode === 'login' ? (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handlePasswordReset()}
+                    className="block mx-auto text-[11px] text-sky-300 hover:text-sky-200 underline-offset-2 hover:underline disabled:opacity-50"
+                  >
+                    パスワードを忘れた場合
+                  </button>
+                ) : null}
+              </form>
             </div>
           ) : !selectedRoomId ? (
             /* 5 Server Room Selection Grid */

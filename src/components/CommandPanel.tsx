@@ -9,6 +9,7 @@ import {
   Shield,
   Sparkles,
   Swords,
+  Users,
   Wheat,
 } from 'lucide-react';
 import { COSTS, type WorldWarEngine } from '../game/engine';
@@ -249,7 +250,7 @@ export function CommandPanel({ hud, activeTab, onChangeTab, engineRef }: Command
                 ))}
               </div>
               <p className="text-[11px] text-slate-400 mt-1.5">
-                自国ボールから隣接する国へドラッグで出撃・増援できます。
+                自国ボールから隣接する国・同盟国へドラッグで出撃・援軍できます。
               </p>
             </div>
 
@@ -279,15 +280,26 @@ export function CommandPanel({ hud, activeTab, onChangeTab, engineRef }: Command
               </div>
             ) : prov && ownerDef ? (
               <div className="space-y-2.5 pb-3 border-b border-white/10">
-                <button
-                  type="button"
-                  onClick={() => engineRef.current?.launchAttackAtSelected()}
-                  disabled={rel?.status === 'nap' || rel?.status === 'alliance'}
-                  className="w-full py-2.5 px-4 rounded-lg bg-[#C83E2B] hover:bg-[#b53523] disabled:opacity-40 text-white text-xs font-semibold flex items-center justify-center gap-2 transition-colors"
-                >
-                  <Swords className="w-4 h-4" />
-                  <span>{provDef?.name}へ最寄り領から出撃</span>
-                </button>
+                {rel?.status === 'alliance' ? (
+                  <button
+                    type="button"
+                    onClick={() => engineRef.current?.launchAttackAtSelected()}
+                    className="w-full py-2.5 px-4 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center justify-center gap-2 transition-colors"
+                  >
+                    <Users className="w-4 h-4" />
+                    <span>{provDef?.name}（同盟国）へ援軍を送る</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => engineRef.current?.launchAttackAtSelected()}
+                    disabled={rel?.status === 'nap'}
+                    className="w-full py-2.5 px-4 rounded-lg bg-[#C83E2B] hover:bg-[#b53523] disabled:opacity-40 text-white text-xs font-semibold flex items-center justify-center gap-2 transition-colors"
+                  >
+                    <Swords className="w-4 h-4" />
+                    <span>{provDef?.name}へ最寄り領から出撃</span>
+                  </button>
+                )}
                 <ActionRow
                   title="先制砲撃支援"
                   desc={`着弾時に約${10 + hud.playerTech.attackLv * 2}の損害と士気低下`}
@@ -429,13 +441,23 @@ export function CommandPanel({ hud, activeTab, onChangeTab, engineRef }: Command
                   ) : null}
 
                   {rel.status === 'alliance' ? (
-                    <ActionRow
-                      title="共同作戦要請"
-                      desc="同盟軍を交戦相手へ即時出撃させる"
-                      costText={`資金 ${COSTS.callAlly}`}
-                      disabled={gold < COSTS.callAlly}
-                      onClick={() => engineRef.current?.callAllyAttack(ownerDef.id)}
-                    />
+                    <>
+                      <ActionRow
+                        title="同盟国へ援軍を送る"
+                        desc={`${provDef?.name}へ隣接する自国領から兵を派遣`}
+                        costText={`${Math.round(hud.sendRatio * 100)}%`}
+                        disabled={false}
+                        icon={<Users className="w-3.5 h-3.5 text-emerald-400" />}
+                        onClick={() => engineRef.current?.launchAttackAtSelected()}
+                      />
+                      <ActionRow
+                        title="共同作戦要請"
+                        desc="同盟軍を交戦相手へ即時出撃させる"
+                        costText={`資金 ${COSTS.callAlly}`}
+                        disabled={gold < COSTS.callAlly}
+                        onClick={() => engineRef.current?.callAllyAttack(ownerDef.id)}
+                      />
+                    </>
                   ) : null}
 
                   {rel.status === 'war' ? (
@@ -461,16 +483,23 @@ export function CommandPanel({ hud, activeTab, onChangeTab, engineRef }: Command
                   {/* Peaceful annexation if enemy reduced to 1 weak province */}
                   {(() => {
                     const targetSummary = hud.activeNations.find((n) => n.id === ownerDef.id);
-                    const canDemand =
-                      targetSummary &&
-                      targetSummary.provinces === 1 &&
-                      hud.playerTotalTroops >= targetSummary.troops * 2.5;
                     if (!targetSummary || targetSummary.provinces !== 1) return null;
+                    const maxOtherProvs = hud.activeNations.reduce(
+                      (max, n) => (n.provinces > max ? n.provinces : max),
+                      0
+                    );
+                    const isLargest = hud.playerProvinces > maxOtherProvs;
+                    const reqMult = isLargest ? 5 : 30;
+                    const canDemand = hud.playerTotalTroops >= targetSummary.troops * reqMult;
                     return (
                       <ActionRow
                         title="降伏勧告 (無血併合)"
-                        desc="自軍総兵力が相手の2.5倍以上で成功"
-                        costText={canDemand ? '実行可' : '兵力不足'}
+                        desc={
+                          isLargest
+                            ? '領地数単独1位中：自軍が相手の5倍以上で成功'
+                            : '通常時は自軍30倍以上（領地数1位なら5倍）で成功'
+                        }
+                        costText={canDemand ? '実行可' : `${reqMult}倍必要`}
                         disabled={!canDemand}
                         onClick={() => engineRef.current?.demandAnnex(ownerDef.id)}
                       />

@@ -135,7 +135,7 @@ export const COUNTRY_META: Record<string, CountryMeta> = {
   '232': { name: 'エリトリア', region: 'アフリカ', accent: '#DC2626', personality: 'defensive', flag: { type: 'diag', c1: '#16A34A', c2: '#0EA5E9', stripe: '#DC2626' } },
   '262': { name: 'ジブチ', region: 'アフリカ', accent: '#0284C7', personality: 'merchant', flag: { type: 'h2', colors: ['#38BDF8', '#16A34A'] } },
   '231': { name: 'エチオピア', region: 'アフリカ', accent: '#15803D', personality: 'diplomatic', anchor: [40.0, 9.0], flag: { type: 'h3', colors: ['#16A34A', '#FACC15', '#DC2626'], emblem: '#1D4ED8' } },
-  '706': { name: 'ソマリア', region: 'アフリカ', accent: '#0284C7', personality: 'merchant', flag: { type: 'solid', bg: '#38BDF8', emblem: '#FFFFFF' } },
+  '706': { name: 'ソマリア', region: 'アフリカ', accent: '#0284C7', personality: 'merchant', anchor: [47.5, 5.5], flag: { type: 'solid', bg: '#38BDF8', emblem: '#FFFFFF' } },
   '404': { name: 'ケニア', region: 'アフリカ', accent: '#15803D', personality: 'merchant', anchor: [37.9, 0.5], flag: { type: 'h3', colors: ['#18181B', '#DC2626', '#15803D'] } },
   '800': { name: 'ウガンダ', region: 'アフリカ', accent: '#CA8A04', personality: 'defensive', flag: { type: 'h3', colors: ['#18181B', '#FACC15', '#DC2626'] } },
   '834': { name: 'タンザニア', region: 'アフリカ', accent: '#0284C7', personality: 'diplomatic', anchor: [35.0, -6.2], flag: { type: 'diag', c1: '#16A34A', c2: '#0284C7', stripe: '#18181B' } },

@@ -13,6 +13,12 @@ import {
   saveGameMeta,
 } from './gameContent';
 import { SoundEngine } from './sound';
+import {
+  formatJapaneseTroops,
+  parseTroopLabel,
+  type StudyChapter,
+  type StudyScenarioId,
+} from './studyData';
 import type {
   RtcRealtimeEvent,
   RtcShellEvent,
@@ -359,6 +365,25 @@ export class WorldWarEngine {
   private onlineRealtimeEventCallback:
     | ((event: RtcRealtimeEvent) => void)
     | null = null;
+
+  // Historical Study Mode (学習モード) state — fully isolated from solo saves & online mode
+  private studyMode = false;
+  private studyScenario: StudyScenarioId = 'ww2';
+  private studyChapter: StudyChapter | null = null;
+  private studyTroopLabels: Record<string, string> = {};
+  private studyTroopValues: Map<string, number> = new Map();
+  private studyInitialTroops: Map<string, number> = new Map();
+  private studySquadLabels: Map<number, string> = new Map();
+  private studySquadMeta: Map<
+    number,
+    { amount: number; damage?: number; reinforce: boolean; capture: boolean }
+  > = new Map();
+  private studyShellDamage: Map<number, number> = new Map();
+  private studyHighlightIds: Set<string> = new Set();
+  private studyWarNations: Set<string> = new Set();
+  private studyAllyNations: Set<string> = new Set();
+  private studyTimers: number[] = [];
+  private studyInitialOwners: Record<string, string> = {};
   private onlineRealtimeConnected = false;
   private onlineSeq = 0;
   private lastAppliedSeq = 0;
@@ -944,6 +969,7 @@ export class WorldWarEngine {
   }
 
   public saveGame(silent = false, slot?: number): boolean {
+    if (this.studyMode || this.onlineMode) return false;
     if (this.state !== 'PLAYING' && this.state !== 'PAUSED') return false;
     if (typeof window === 'undefined') return false;
 
@@ -1229,6 +1255,9 @@ export class WorldWarEngine {
   }): void {
     this.sound.unlock();
     this.sound.playWarHorn();
+    this.clearStudyTimers();
+    this.studyMode = false;
+    this.studyChapter = null;
     this.onlineMode = true;
     this.onlineIsHost = params.isHost;
     this.onlineMatchId = params.matchId;
@@ -1982,7 +2011,8 @@ export class WorldWarEngine {
           (p) => p.ownerId === action.targetId
         );
         if (targetProvs.length !== 1) return;
-        if (this.getNationTroops(actorId) < this.getNationTroops(action.targetId) * 2.5) return;
+        const reqMult = this.getAnnexRequiredMultiplier(actorId);
+        if (this.getNationTroops(actorId) < this.getNationTroops(action.targetId) * reqMult) return;
         const p = targetProvs[0];
         p.ownerId = actorId;
         p.isCapital = false;
@@ -2017,7 +2047,297 @@ export class WorldWarEngine {
     this.emitHud(true);
   }
 
+  private clearStudyTimers(): void {
+    for (const id of this.studyTimers) {
+      window.clearTimeout(id);
+    }
+    this.studyTimers = [];
+  }
+
+  private resetStudyNumbers(chapter: StudyChapter): void {
+    this.studyTroopLabels = { ...chapter.troopLabels };
+    this.studyTroopValues.clear();
+    this.studyInitialTroops.clear();
+    for (const [id, label] of Object.entries(chapter.troopLabels)) {
+      const parsed = parseTroopLabel(label);
+      if (parsed !== null) {
+        this.studyTroopValues.set(id, parsed);
+        this.studyInitialTroops.set(id, parsed);
+      }
+    }
+    for (const [provId, ownerId] of Object.entries(this.studyInitialOwners)) {
+      const prov = this.provinces[provId];
+      if (prov) {
+        prov.ownerId = ownerId;
+        prov.hitFlash = 0;
+        prov.captureFlash = 0;
+        prov.moodTimer = 0;
+      }
+    }
+    this.markMapDirty();
+  }
+
+  public getStudyTroopSnapshot(): Record<string, { current: number; initial: number; label: string }> {
+    const out: Record<string, { current: number; initial: number; label: string }> = {};
+    for (const [id, initial] of this.studyInitialTroops.entries()) {
+      const current = this.studyTroopValues.get(id) ?? initial;
+      out[id] = {
+        current,
+        initial,
+        label: this.studyTroopLabels[id] ?? formatJapaneseTroops(current),
+      };
+    }
+    return out;
+  }
+
+  private setStudyTroopValue(id: string, nextVal: number): void {
+    const clamped = Math.max(10000, Math.round(nextVal));
+    this.studyTroopValues.set(id, clamped);
+    this.studyTroopLabels[id] = formatJapaneseTroops(clamped);
+  }
+
+  private scheduleStudyAnimations(chapter: StudyChapter): void {
+    this.clearStudyTimers();
+    this.squads = [];
+    this.shells = [];
+    this.particles = [];
+    this.labels = [];
+    this.speechBubbles = [];
+    this.studySquadLabels.clear();
+    this.studySquadMeta.clear();
+    this.studyShellDamage.clear();
+    this.resetStudyNumbers(chapter);
+
+    for (const b of chapter.bubbles ?? []) {
+      const tone =
+        b.tone === 'war' || b.tone === 'peace' || b.tone === 'panic' || b.tone === 'gold'
+          ? b.tone
+          : 'normal';
+      this.spawnBubble(b.provinceId, b.text, {
+        tone,
+        duration: 6.2,
+      });
+    }
+
+    for (const atk of chapter.attacks) {
+      const delayMs = Math.max(80, Math.round((atk.delay ?? 0.25) * 600));
+      const timerId = window.setTimeout(() => {
+        if (!this.studyMode || this.studyChapter?.id !== chapter.id) return;
+        const fromDef = PROVINCE_MAP[atk.from];
+        const toDef = PROVINCE_MAP[atk.to];
+        if (!fromDef || !toDef) return;
+        const amount = parseTroopLabel(atk.troopsLabel) ?? 200000;
+        const isReinforce = Boolean(atk.reinforce);
+        // Deduct attacker expedition force on launch so both sides visibly shift right away
+        const srcCur = this.studyTroopValues.get(atk.from);
+        if (!isReinforce && srcCur !== undefined && srcCur > 40000) {
+          const sentCost = Math.min(Math.round(srcCur * 0.28), Math.round(amount * 0.42));
+          if (sentCost >= 10000) {
+            this.setStudyTroopValue(atk.from, srcCur - sentCost);
+            this.spawnLabel(fromDef.x, fromDef.y - 16, `出撃 -${formatJapaneseTroops(sentCost)}`, '#FDE047');
+          }
+        }
+        const sqId = this.nextId++;
+        this.studySquadLabels.set(sqId, atk.troopsLabel);
+        this.studySquadMeta.set(sqId, {
+          amount,
+          damage: atk.damage,
+          reinforce: isReinforce,
+          capture: Boolean(atk.capture),
+        });
+        this.squads.push({
+          id: sqId,
+          ownerId: atk.owner,
+          fromId: atk.from,
+          toId: atk.to,
+          startX: fromDef.x,
+          startY: fromDef.y,
+          endX: toDef.x,
+          endY: toDef.y,
+          progress: 0,
+          speed: Math.max(0.42, (atk.speed ?? 0.34) * 1.45),
+          troops: Math.max(1, Math.round(amount / 10000)),
+          isReinforce,
+        });
+        this.sound.playMarch();
+      }, delayMs);
+      this.studyTimers.push(timerId);
+    }
+
+    for (const sh of chapter.shells ?? []) {
+      const delayMs = Math.max(100, Math.round((sh.delay ?? 0.8) * 600));
+      const timerId = window.setTimeout(() => {
+        if (!this.studyMode || this.studyChapter?.id !== chapter.id) return;
+        const fromDef = PROVINCE_MAP[sh.from];
+        const toDef = PROVINCE_MAP[sh.to];
+        if (!fromDef || !toDef) return;
+        if (sh.kind === 'nuke') {
+          this.sound.playSiren();
+          this.pushNews('【歴史再現】原子爆弾投下！', 'war');
+        }
+        const shId = this.nextId++;
+        if (typeof sh.damage === 'number' && sh.damage > 0) {
+          this.studyShellDamage.set(shId, sh.damage);
+        }
+        this.shells.push({
+          id: shId,
+          ownerId: sh.owner,
+          startX: fromDef.x,
+          startY: fromDef.y,
+          endX: toDef.x,
+          endY: toDef.y,
+          progress: 0,
+          duration: (sh.duration ?? (sh.kind === 'nuke' ? 2.2 : 1.0)) * 0.82,
+          targetProvinceId: sh.to,
+          damage: sh.damage ?? 0,
+          kind: sh.kind,
+        });
+      }, delayMs);
+      this.studyTimers.push(timerId);
+    }
+  }
+
+  public startStudyMode(scenario: StudyScenarioId, chapter: StudyChapter): void {
+    this.sound.unlock();
+    this.sound.playClick();
+    if (this.onlineMode) {
+      this.exitOnlineMode();
+    }
+    this.studyMode = true;
+    this.studyScenario = scenario;
+    this.activeSaveSlot = null;
+    this.autoSaveTimer = 0;
+    this.latestAchievement = null;
+    this.latestAccessory = null;
+    this.applyStudyChapter(chapter, scenario);
+  }
+
+  public applyStudyChapter(chapter: StudyChapter, scenario?: StudyScenarioId): void {
+    if (scenario) this.studyScenario = scenario;
+    this.studyMode = true;
+    this.studyChapter = chapter;
+    this.scenario = this.studyScenario;
+    this.clearStudyTimers();
+
+    const focusId = NATION_MAP[chapter.camera.focus] ? chapter.camera.focus : '276';
+    this.initWorld(focusId, 'normal', this.studyScenario);
+
+    // Apply historical frontline territory overrides for this chapter
+    if (chapter.owners) {
+      for (const [provId, ownerId] of Object.entries(chapter.owners)) {
+        const prov = this.provinces[provId];
+        if (prov && NATION_MAP[ownerId]) {
+          prov.ownerId = ownerId;
+        }
+      }
+    }
+    // Snapshot initial chapter ownership so Replay resets any captured territories cleanly
+    this.studyInitialOwners = {};
+    for (const [provId, prov] of Object.entries(this.provinces)) {
+      this.studyInitialOwners[provId] = prov.ownerId;
+    }
+
+    // Recompute clean diplomatic blocs for this exact historical chapter
+    this.relations = {};
+    this.studyWarNations.clear();
+    this.studyAllyNations.clear();
+    for (const [a, b] of chapter.alliances) {
+      if (!NATION_MAP[a] || !NATION_MAP[b]) continue;
+      this.relations[this.relKey(a, b)] = {
+        status: 'alliance',
+        opinion: 85,
+        napTimer: 0,
+        warTime: 0,
+        giftCooldown: 0,
+      };
+      this.studyAllyNations.add(a);
+      this.studyAllyNations.add(b);
+    }
+    for (const [a, b] of chapter.wars) {
+      if (!NATION_MAP[a] || !NATION_MAP[b]) continue;
+      this.relations[this.relKey(a, b)] = {
+        status: 'war',
+        opinion: -90,
+        napTimer: 0,
+        warTime: 0,
+        giftCooldown: 0,
+      };
+      this.studyWarNations.add(a);
+      this.studyWarNations.add(b);
+    }
+
+    this.studyHighlightIds.clear();
+    for (const id of Object.keys(chapter.troopLabels)) this.studyHighlightIds.add(id);
+    for (const a of chapter.attacks) {
+      this.studyHighlightIds.add(a.from);
+      this.studyHighlightIds.add(a.to);
+    }
+    for (const sh of chapter.shells ?? []) {
+      this.studyHighlightIds.add(sh.from);
+      this.studyHighlightIds.add(sh.to);
+    }
+    for (const b of chapter.bubbles ?? []) {
+      this.studyHighlightIds.add(b.provinceId);
+    }
+
+    this.state = 'PLAYING';
+    this.speed = 1;
+    this.selectedProvinceId = focusId;
+    this.defcon = this.studyScenario === 'ww2' && (chapter.shells ?? []).some((s) => s.kind === 'nuke') ? 1 : 3;
+    this.incomingNukeAlert = null;
+    this.activeEvent = null;
+    this.alliedPing = null;
+    this.focusProvince(focusId, chapter.camera.zoom);
+    this.markMapDirty();
+    this.news = [];
+    this.pushNews(`【学習】${chapter.dateLabel}：${chapter.title}`, 'info');
+    this.scheduleStudyAnimations(chapter);
+    this.emitHud(true);
+  }
+
+  public replayStudyChapter(): void {
+    if (!this.studyMode || !this.studyChapter) return;
+    this.sound.unlock();
+    this.sound.playClick();
+    this.focusProvince(this.studyChapter.camera.focus, this.studyChapter.camera.zoom);
+    this.scheduleStudyAnimations(this.studyChapter);
+    this.emitHud(true);
+  }
+
+  public exitStudyMode(): void {
+    if (!this.studyMode) return;
+    this.clearStudyTimers();
+    this.studyMode = false;
+    this.studyChapter = null;
+    this.studyTroopLabels = {};
+    this.studyTroopValues.clear();
+    this.studyInitialTroops.clear();
+    this.studySquadLabels.clear();
+    this.studySquadMeta.clear();
+    this.studyShellDamage.clear();
+    this.studyInitialOwners = {};
+    this.studyHighlightIds.clear();
+    this.studyWarNations.clear();
+    this.studyAllyNations.clear();
+    this.squads = [];
+    this.shells = [];
+    this.speechBubbles = [];
+    this.particles = [];
+    this.labels = [];
+    this.sound.playClick();
+    this.state = 'TITLE_MENU';
+    this.playerNationId = '392';
+    this.scenario = 'modern';
+    this.initWorld(this.playerNationId, this.difficulty, this.scenario);
+    this.focusProvince(this.playerNationId, this.getStartingZoom(this.playerNationId));
+    this.emitHud(true);
+  }
+
   public returnToTitle(): void {
+    if (this.studyMode) {
+      this.exitStudyMode();
+      return;
+    }
     if (this.onlineMode) {
       this.exitOnlineMode();
       this.sound.playClick();
@@ -2034,7 +2354,7 @@ export class WorldWarEngine {
   }
 
   public setSpeed(speed: 0 | 1 | 2): void {
-    if (this.onlineMode) return;
+    if (this.onlineMode || this.studyMode) return;
     if (this.state !== 'PLAYING' && this.state !== 'PAUSED') return;
     this.speed = speed;
     this.state = speed === 0 ? 'PAUSED' : 'PLAYING';
@@ -2043,7 +2363,7 @@ export class WorldWarEngine {
   }
 
   public togglePause(): void {
-    if (this.onlineMode) return;
+    if (this.onlineMode || this.studyMode) return;
     if (this.state === 'PLAYING') {
       this.state = 'PAUSED';
       this.speed = 0;
@@ -2063,6 +2383,7 @@ export class WorldWarEngine {
   }
 
   public setSendRatio(ratio: 0.25 | 0.5 | 0.75 | 1): void {
+    if (this.state !== 'PLAYING') return;
     this.sendRatio = ratio;
     this.sound.playClick();
     this.emitHud(true);
@@ -2189,7 +2510,8 @@ export class WorldWarEngine {
     const hitId = this.findProvinceAt(pt.x, pt.y);
 
     if (
-      (this.state === 'PLAYING' || this.state === 'PAUSED') &&
+      !this.studyMode &&
+      this.state === 'PLAYING' &&
       hitId &&
       this.provinces[hitId].ownerId === this.playerNationId &&
       this.provinces[hitId].troops >= 2
@@ -2215,7 +2537,7 @@ export class WorldWarEngine {
     this.dragFromId = null;
     this.isPanning = false;
 
-    if (this.state !== 'PLAYING' && this.state !== 'PAUSED') {
+    if (this.state !== 'PLAYING') {
       if (!wasPan && hitId && this.state === 'TITLE_MENU') {
         this.setPlayerNation(hitId);
       }
@@ -2243,7 +2565,7 @@ export class WorldWarEngine {
   }
 
   public launchAttackAtSelected(): void {
-    if (this.state !== 'PLAYING' && this.state !== 'PAUSED') return;
+    if (this.state !== 'PLAYING') return;
     if (!this.selectedProvinceId) return;
     const targetId = this.selectedProvinceId;
     const targetDef = PROVINCE_MAP[targetId];
@@ -2265,31 +2587,41 @@ export class WorldWarEngine {
       return;
     }
 
+    let isAllyTarget = false;
     if (targetProv.ownerId !== this.playerNationId) {
       const rel = this.getRelation(this.playerNationId, targetProv.ownerId);
-      if (rel.status === 'nap' || rel.status === 'alliance') {
-        this.pushNews(`${NATION_MAP[targetProv.ownerId].name}とは条約中です`, 'info');
+      if (rel.status === 'nap') {
+        this.pushNews(`${NATION_MAP[targetProv.ownerId].name}とは不可侵条約中です`, 'info');
         this.emitHud(true);
         return;
       }
+      if (rel.status === 'alliance') {
+        isAllyTarget = true;
+      }
     }
 
-    this.trySendSquad(bestSrc, targetId, this.sendRatio);
+    const sent = this.trySendSquad(bestSrc, targetId, this.sendRatio);
+    if (sent && isAllyTarget) {
+      this.pushNews(`${targetDef.name}（同盟国）へ援軍を派遣しました`, 'peace');
+    }
     this.emitHud(true);
   }
 
   public trySendSquad(fromId: string, toId: string, ratio: number, isRemote = false): boolean {
+    if (!isRemote && this.state === 'PAUSED') return false;
     const src = this.provinces[fromId];
     const dst = this.provinces[toId];
     if (!src || !dst) return false;
     if (src.troops < 2) return false;
 
     const ownerId = src.ownerId;
-    const isFriendly = dst.ownerId === ownerId;
+    let isFriendly = dst.ownerId === ownerId;
     if (!isFriendly) {
       const rel = this.getRelation(ownerId, dst.ownerId);
-      if (rel.status === 'nap' || rel.status === 'alliance') return false;
-      if (rel.status !== 'war') {
+      if (rel.status === 'nap') return false;
+      if (rel.status === 'alliance') {
+        isFriendly = true;
+      } else if (rel.status !== 'war') {
         rel.status = 'war';
         rel.opinion = Math.max(-100, rel.opinion - 40);
         rel.warTime = 0;
@@ -2350,6 +2682,7 @@ export class WorldWarEngine {
 
   // === DOMESTIC ACTIONS ===
   public upgradeEconomy(): void {
+    if (this.state !== 'PLAYING') return;
     const p = this.selectedProvinceId ? this.provinces[this.selectedProvinceId] : null;
     const n = this.nations[this.playerNationId];
     if (!p || p.ownerId !== this.playerNationId || p.economyLv >= 5) return;
@@ -2367,6 +2700,7 @@ export class WorldWarEngine {
   }
 
   public upgradeAgri(): void {
+    if (this.state !== 'PLAYING') return;
     const p = this.selectedProvinceId ? this.provinces[this.selectedProvinceId] : null;
     const n = this.nations[this.playerNationId];
     if (!p || p.ownerId !== this.playerNationId || p.agriLv >= 5) return;
@@ -2382,6 +2716,7 @@ export class WorldWarEngine {
   }
 
   public upgradeFactory(): void {
+    if (this.state !== 'PLAYING') return;
     const p = this.selectedProvinceId ? this.provinces[this.selectedProvinceId] : null;
     const n = this.nations[this.playerNationId];
     if (!p || p.ownerId !== this.playerNationId || p.factoryLv >= 5) return;
@@ -2396,6 +2731,7 @@ export class WorldWarEngine {
   }
 
   public holdFestival(): void {
+    if (this.state !== 'PLAYING') return;
     const p = this.selectedProvinceId ? this.provinces[this.selectedProvinceId] : null;
     const n = this.nations[this.playerNationId];
     if (!p || p.ownerId !== this.playerNationId || p.morale >= 100) return;
@@ -2411,6 +2747,7 @@ export class WorldWarEngine {
   }
 
   public moveCapital(): void {
+    if (this.state !== 'PLAYING') return;
     const p = this.selectedProvinceId ? this.provinces[this.selectedProvinceId] : null;
     const n = this.nations[this.playerNationId];
     if (!p || p.ownerId !== this.playerNationId || p.isCapital) return;
@@ -2434,6 +2771,7 @@ export class WorldWarEngine {
 
   // === MILITARY ACTIONS ===
   public recruitTroops(): void {
+    if (this.state !== 'PLAYING') return;
     const p = this.selectedProvinceId ? this.provinces[this.selectedProvinceId] : null;
     const n = this.nations[this.playerNationId];
     if (!p || p.ownerId !== this.playerNationId) return;
@@ -2452,6 +2790,7 @@ export class WorldWarEngine {
   }
 
   public upgradeFort(): void {
+    if (this.state !== 'PLAYING') return;
     const p = this.selectedProvinceId ? this.provinces[this.selectedProvinceId] : null;
     const n = this.nations[this.playerNationId];
     if (!p || p.ownerId !== this.playerNationId || p.fortLv >= 4) return;
@@ -2466,6 +2805,7 @@ export class WorldWarEngine {
   }
 
   public upgradeTech(kind: 'attack' | 'defense' | 'speed'): void {
+    if (this.state !== 'PLAYING') return;
     const n = this.nations[this.playerNationId];
     if (kind === 'attack') {
       if (n.tech.attackLv >= 5) return;
@@ -2495,6 +2835,7 @@ export class WorldWarEngine {
   }
 
   public fireArtillery(): void {
+    if (this.state !== 'PLAYING') return;
     const p = this.selectedProvinceId ? this.provinces[this.selectedProvinceId] : null;
     const n = this.nations[this.playerNationId];
     if (!p || p.ownerId === this.playerNationId) return;
@@ -2549,6 +2890,7 @@ export class WorldWarEngine {
   }
 
   public fireNuke(): void {
+    if (this.state !== 'PLAYING') return;
     const p = this.selectedProvinceId ? this.provinces[this.selectedProvinceId] : null;
     const n = this.nations[this.playerNationId];
     if (!p || p.ownerId === this.playerNationId) return;
@@ -2691,6 +3033,7 @@ export class WorldWarEngine {
 
   // === DIPLOMACY ACTIONS ===
   public sendGift(targetNationId: string): void {
+    if (this.state !== 'PLAYING') return;
     const n = this.nations[this.playerNationId];
     const rel = this.getRelation(this.playerNationId, targetNationId);
     if (n.gold < COSTS.gift || rel.giftCooldown > 0) return;
@@ -2704,6 +3047,7 @@ export class WorldWarEngine {
   }
 
   public signNap(targetNationId: string): void {
+    if (this.state !== 'PLAYING') return;
     const n = this.nations[this.playerNationId];
     const rel = this.getRelation(this.playerNationId, targetNationId);
     if (rel.status !== 'neutral' || n.gold < COSTS.nap || rel.opinion < -10) return;
@@ -2718,6 +3062,7 @@ export class WorldWarEngine {
   }
 
   public formAlliance(targetNationId: string): void {
+    if (this.state !== 'PLAYING') return;
     const rel = this.getRelation(this.playerNationId, targetNationId);
     if (rel.status === 'war' || rel.status === 'alliance' || rel.opinion < 45) return;
     rel.status = 'alliance';
@@ -2737,6 +3082,7 @@ export class WorldWarEngine {
   }
 
   public pingAlly(provinceId: string, mode: 'attack' | 'defend'): void {
+    if (this.state !== 'PLAYING') return;
     const prov = this.provinces[provinceId];
     if (!prov) return;
     this.alliedPing = {
@@ -2762,12 +3108,14 @@ export class WorldWarEngine {
   }
 
   public clearAlliedPing(): void {
+    if (this.state !== 'PLAYING') return;
     this.alliedPing = null;
     this.sound.playClick();
     this.emitHud(true);
   }
 
   public callAllyAttack(targetNationId: string): void {
+    if (this.state !== 'PLAYING') return;
     const n = this.nations[this.playerNationId];
     const rel = this.getRelation(this.playerNationId, targetNationId);
     if (rel.status !== 'alliance' || n.gold < COSTS.callAlly) return;
@@ -2800,6 +3148,7 @@ export class WorldWarEngine {
   }
 
   public declareWar(targetNationId: string): void {
+    if (this.state !== 'PLAYING') return;
     const rel = this.getRelation(this.playerNationId, targetNationId);
     if (rel.status === 'war') return;
     rel.status = 'war';
@@ -2814,6 +3163,7 @@ export class WorldWarEngine {
   }
 
   public proposePeace(targetNationId: string): void {
+    if (this.state !== 'PLAYING') return;
     const n = this.nations[this.playerNationId];
     const rel = this.getRelation(this.playerNationId, targetNationId);
     if (rel.status !== 'war') return;
@@ -2833,10 +3183,27 @@ export class WorldWarEngine {
     this.emitHud(true);
   }
 
+  private getAnnexRequiredMultiplier(actorId: string): number {
+    const counts: Record<string, number> = {};
+    for (const p of Object.values(this.provinces)) {
+      counts[p.ownerId] = (counts[p.ownerId] ?? 0) + 1;
+    }
+    const actorCount = counts[actorId] ?? 0;
+    let maxOtherCount = 0;
+    for (const [ownerId, count] of Object.entries(counts)) {
+      if (ownerId !== actorId && count > maxOtherCount) {
+        maxOtherCount = count;
+      }
+    }
+    return actorCount > maxOtherCount ? 5 : 30;
+  }
+
   public demandAnnex(targetNationId: string): void {
+    if (this.state !== 'PLAYING') return;
     const targetProvs = Object.values(this.provinces).filter((p) => p.ownerId === targetNationId);
     if (targetProvs.length !== 1) return;
-    if (this.getNationTroops(this.playerNationId) < this.getNationTroops(targetNationId) * 2.5) return;
+    const reqMult = this.getAnnexRequiredMultiplier(this.playerNationId);
+    if (this.getNationTroops(this.playerNationId) < this.getNationTroops(targetNationId) * reqMult) return;
 
     const p = targetProvs[0];
     p.ownerId = this.playerNationId;
@@ -2922,6 +3289,29 @@ export class WorldWarEngine {
   }
 
   private step(dt: number): void {
+    if (this.studyMode) {
+      this.stepVisualsOnly(dt);
+      const arrived: MarchingSquad[] = [];
+      for (const sq of this.squads) {
+        sq.progress += sq.speed * dt;
+        if (sq.progress >= 1) arrived.push(sq);
+      }
+      if (arrived.length > 0) {
+        this.squads = this.squads.filter((s) => s.progress < 1);
+        for (const sq of arrived) this.resolveSquadArrival(sq);
+      }
+      const landed: ArtilleryShell[] = [];
+      for (const sh of this.shells) {
+        sh.progress += dt / sh.duration;
+        if (sh.progress >= 1) landed.push(sh);
+      }
+      if (landed.length > 0) {
+        this.shells = this.shells.filter((s) => s.progress < 1);
+        for (const sh of landed) this.resolveShellHit(sh);
+      }
+      return;
+    }
+
     this.elapsedSeconds += dt;
     this.timelapseTimer += dt;
     if (this.timelapseTimer >= 8) {
@@ -3066,7 +3456,64 @@ export class WorldWarEngine {
     if (!prov) return;
     const def = PROVINCE_MAP[prov.id];
 
-    // On online guests, host-synced shells (negative id) play full impact VFX/sound without double-applying damage
+    // In Study Mode: apply realistic live troop reduction + explosion VFX/labels!
+    if (this.studyMode) {
+      this.studyShellDamage.delete(sh.id);
+      const isSameOrAlly =
+        sh.ownerId === prov.ownerId ||
+        this.getRelation(sh.ownerId, prov.ownerId).status === 'alliance';
+      if (isSameOrAlly && sh.kind !== 'nuke') {
+        // Territory was already liberated/captured by an ally while shell was in flight — skip friendly fire
+        return;
+      }
+      prov.hitFlash = 1;
+      const curVal = this.studyTroopValues.get(prov.id);
+      const explicitDmg = this.studyShellDamage.get(sh.id);
+      if (sh.kind === 'nuke') {
+        const loss =
+          curVal !== undefined
+            ? Math.max(10000, Math.round(explicitDmg ?? curVal * 0.65))
+            : Math.round(explicitDmg ?? 150000);
+        if (curVal !== undefined) {
+          this.setStudyTroopValue(prov.id, Math.max(10000, curVal - loss));
+        }
+        prov.moodTimer = 4.5;
+        prov.lastMood = 'hurt';
+        this.sound.playNukeBoom();
+        this.shakeTime = Math.max(this.shakeTime, 0.72);
+        if (!this.prefersReducedMotion) this.nukeFlash = 0.92;
+        this.particles.push({
+          x: def.x, y: def.y, vx: 0, vy: 0, size: 14, color: '#FEF08A', life: 0, maxLife: 1.05, kind: 'ring',
+        });
+        this.particles.push({
+          x: def.x, y: def.y, vx: 0, vy: 0, size: 8, color: '#F97316', life: 0, maxLife: 1.25, kind: 'ring',
+        });
+        this.spawnBurst(def.x, def.y, '#FEF08A', 22, 'spark');
+        this.spawnBurst(def.x, def.y, '#F97316', 20, 'smoke');
+        this.spawnBurst(def.x, def.y, '#334155', 16, 'smoke');
+        this.spawnLabel(def.x, def.y - 26, `壊滅 -${formatJapaneseTroops(loss)}`, '#FACC15');
+        this.spawnBubble(prov.id, pickLine(BUBBLE_LINES.nukeHit), { icon: 'skull', tone: 'panic', duration: 4.5 });
+        this.pushNews(`【被害】${this.getNationName(prov.ownerId)}に壊滅的被害（-${formatJapaneseTroops(loss)}）`, 'war');
+        this.emitHud(true);
+      } else {
+        const loss =
+          curVal !== undefined
+            ? Math.max(10000, Math.round(explicitDmg ?? Math.min(curVal * 0.22, Math.max(60000, curVal * 0.14))))
+            : Math.round(explicitDmg ?? 100000);
+        if (curVal !== undefined) {
+          this.setStudyTroopValue(prov.id, Math.max(10000, curVal - loss));
+        }
+        prov.moodTimer = 2.4;
+        prov.lastMood = 'worried';
+        this.sound.playBoom(0.95);
+        this.shakeTime = Math.max(this.shakeTime, 0.16);
+        this.spawnBurst(def.x, def.y, '#F97316', 12, 'smoke');
+        this.spawnLabel(def.x, def.y - 20, `砲撃 -${formatJapaneseTroops(loss)}`, '#F87171');
+      }
+      return;
+    }
+
+    // On online guests for host-synced shells, play full impact VFX/sound without modifying game stats
     if (this.onlineMode && !this.onlineIsHost && sh.id < 0) {
       prov.hitFlash = 1;
       if (sh.kind === 'nuke') {
@@ -3192,11 +3639,72 @@ export class WorldWarEngine {
     if (!dst) return;
     const dstDef = PROVINCE_MAP[dst.id];
 
-    // On online guests, host-synced squads (negative id) play subtle arrival VFX without double-applying combat
+    // In Study Mode: apply live troop reduction, reinforcement, floating delta labels, moods, and historical captures!
+    if (this.studyMode) {
+      this.studySquadLabels.delete(sq.id);
+      const meta = this.studySquadMeta.get(sq.id);
+      this.studySquadMeta.delete(sq.id);
+      const amount = meta?.amount ?? 200000;
+      const curDst = this.studyTroopValues.get(dst.id);
+      const isSameOrAlly =
+        sq.ownerId === dst.ownerId ||
+        this.getRelation(sq.ownerId, dst.ownerId).status === 'alliance';
+
+      if (meta?.reinforce || isSameOrAlly) {
+        if (curDst !== undefined) {
+          this.setStudyTroopValue(dst.id, curDst + amount);
+        }
+        dst.moodTimer = 2.0;
+        dst.lastMood = 'happy';
+        const labelPrefix = meta?.reinforce ? '増援' : '合流';
+        this.spawnLabel(dstDef.x, dstDef.y - 18, `${labelPrefix} +${formatJapaneseTroops(amount)}`, '#34D399');
+        this.pushNews(`【${labelPrefix}】${dstDef.name}で同盟軍 ${formatJapaneseTroops(amount)} が合流`, 'peace');
+        return;
+      }
+
+      // Hostile historical clash
+      const loss = Math.max(
+        10000,
+        Math.round(meta?.damage ?? amount * 0.58)
+      );
+      if (curDst !== undefined) {
+        this.setStudyTroopValue(dst.id, Math.max(10000, curDst - loss));
+      }
+      dst.hitFlash = 1;
+      dst.moodTimer = 2.6;
+      dst.lastMood = 'worried';
+      this.sound.playBoom(0.65);
+      this.shakeTime = Math.max(this.shakeTime, 0.11);
+      this.spawnBurst(dstDef.x, dstDef.y, '#F97316', 9, 'smoke');
+      this.spawnBurst(dstDef.x, dstDef.y, '#FEF08A', 6, 'spark');
+
+      if (meta?.capture && dst.ownerId !== sq.ownerId) {
+        dst.ownerId = sq.ownerId;
+        dst.captureFlash = 1;
+        dst.lastMood = 'hurt';
+        this.markMapDirty();
+        this.sound.playCapture();
+        this.spawnLabel(dstDef.x, dstDef.y - 24, `陥落 -${formatJapaneseTroops(loss)}`, '#FACC15');
+        this.pushNews(
+          `【制圧】${dstDef.name}が陥落！（損害 -${formatJapaneseTroops(loss)}）`,
+          'capture'
+        );
+      } else {
+        this.spawnLabel(dstDef.x, dstDef.y - 18, `-${formatJapaneseTroops(loss)}`, '#EF4444');
+        this.pushNews(
+          `【交戦】${dstDef.name}で激戦（損害 -${formatJapaneseTroops(loss)}）`,
+          'war'
+        );
+      }
+      return;
+    }
+
+    // On online guests for host-synced squads, play subtle arrival VFX without mutating territory
     if (this.onlineMode && !this.onlineIsHost && sq.id < 0) {
-      if (sq.ownerId !== dst.ownerId) {
-        dst.hitFlash = Math.max(dst.hitFlash, 0.55);
-        this.spawnBurst(dstDef.x, dstDef.y, '#F97316', 5, 'spark');
+      const guestRel = sq.ownerId === dst.ownerId ? null : this.getRelation(sq.ownerId, dst.ownerId);
+      if (sq.ownerId !== dst.ownerId && guestRel?.status !== 'alliance' && guestRel?.status !== 'nap') {
+        dst.hitFlash = Math.max(dst.hitFlash, 0.65);
+        this.spawnBurst(dstDef.x, dstDef.y, '#F97316', 7, 'spark');
       }
       return;
     }
@@ -3204,6 +3712,24 @@ export class WorldWarEngine {
     if (sq.ownerId === dst.ownerId) {
       dst.troops += sq.troops;
       this.spawnLabel(dstDef.x, dstDef.y - 16, `+${sq.troops}`, '#15803D');
+      return;
+    }
+
+    // Reinforce allied provinces (direct ally send or if an ally captured this province while in flight)
+    const arriveRel = this.getRelation(sq.ownerId, dst.ownerId);
+    if (arriveRel.status === 'alliance') {
+      dst.troops += sq.troops;
+      dst.moodTimer = 1.8;
+      dst.lastMood = 'happy';
+      this.spawnLabel(dstDef.x, dstDef.y - 16, `援軍 +${sq.troops}`, '#15803D');
+      return;
+    }
+    if (arriveRel.status === 'nap') {
+      const src = this.provinces[sq.fromId];
+      if (src && src.ownerId === sq.ownerId) {
+        src.troops += sq.troops;
+      }
+      this.spawnLabel(dstDef.x, dstDef.y - 16, '撤退', '#94A3B8');
       return;
     }
 
@@ -3611,6 +4137,7 @@ export class WorldWarEngine {
   // Decide whether a country ball should be rendered at current zoom level (LOD)
   // Deliberately excludes hover state so moving the cursor never pops balls in and out
   private shouldShowBall(p: typeof PROVINCES[number]): boolean {
+    if (this.studyMode && this.studyHighlightIds.has(p.id)) return true;
     if (p.id === this.selectedProvinceId) return true;
     const st = this.provinces[p.id];
     if (st && st.ownerId === this.playerNationId) return true;
@@ -3707,19 +4234,27 @@ export class WorldWarEngine {
       const path = this.provPaths.get(pDef.id);
       if (!path) continue;
       const pState = this.provinces[pDef.id];
-      const isPlayerOwned = pState.ownerId === this.playerNationId;
-      const rel = isPlayerOwned ? null : this.getRelation(this.playerNationId, pState.ownerId);
+      const isPlayerOwned = !this.studyMode && pState.ownerId === this.playerNationId;
+      const isStudyWar = this.studyMode && this.studyWarNations.has(pState.ownerId);
+      const isStudyAlly = this.studyMode && !isStudyWar && this.studyAllyNations.has(pState.ownerId);
+      const rel = !this.studyMode && !isPlayerOwned ? this.getRelation(this.playerNationId, pState.ownerId) : null;
 
       wctx.fillStyle = this.getNationAccent(pState.ownerId);
-      wctx.globalAlpha = isPlayerOwned ? 0.34 : 0.25;
+      wctx.globalAlpha = this.studyMode
+        ? this.studyHighlightIds.has(pDef.id) || this.studyWarNations.has(pState.ownerId)
+          ? 0.34
+          : 0.16
+        : isPlayerOwned
+        ? 0.34
+        : 0.25;
       wctx.fill(path);
 
       wctx.globalAlpha = 1;
-      wctx.lineWidth = rel?.status === 'war' ? 1.15 : 0.55;
+      wctx.lineWidth = isStudyWar || rel?.status === 'war' ? 1.15 : 0.55;
       wctx.strokeStyle =
-        rel?.status === 'war'
+        isStudyWar || rel?.status === 'war'
           ? '#EF4444'
-          : rel?.status === 'alliance'
+          : isStudyAlly || rel?.status === 'alliance'
           ? '#10B981'
           : 'rgba(20, 32, 48, 0.54)';
       wctx.stroke(path);
@@ -3799,22 +4334,30 @@ export class WorldWarEngine {
         const path = this.provPaths.get(pDef.id);
         if (!path) continue;
         const pState = this.provinces[pDef.id];
-        const isPlayerOwned = pState.ownerId === this.playerNationId;
-        const rel = isPlayerOwned ? null : this.getRelation(this.playerNationId, pState.ownerId);
+        const isPlayerOwned = !this.studyMode && pState.ownerId === this.playerNationId;
+        const isStudyWar = this.studyMode && this.studyWarNations.has(pState.ownerId);
+        const isStudyAlly = this.studyMode && !isStudyWar && this.studyAllyNations.has(pState.ownerId);
+        const rel = !this.studyMode && !isPlayerOwned ? this.getRelation(this.playerNationId, pState.ownerId) : null;
 
         ctx.fillStyle = '#ECE6D8';
         ctx.fill(path);
 
         ctx.fillStyle = this.getNationAccent(pState.ownerId);
-        ctx.globalAlpha = isPlayerOwned ? 0.34 : 0.25;
+        ctx.globalAlpha = this.studyMode
+          ? this.studyHighlightIds.has(pDef.id) || this.studyWarNations.has(pState.ownerId)
+            ? 0.34
+            : 0.16
+          : isPlayerOwned
+          ? 0.34
+          : 0.25;
         ctx.fill(path);
 
         ctx.globalAlpha = 1;
-        ctx.lineWidth = (rel?.status === 'war' ? 1.5 : 0.9) / screenScale;
+        ctx.lineWidth = (isStudyWar || rel?.status === 'war' ? 1.5 : 0.9) / screenScale;
         ctx.strokeStyle =
-          rel?.status === 'war'
+          isStudyWar || rel?.status === 'war'
             ? '#EF4444'
-            : rel?.status === 'alliance'
+            : isStudyAlly || rel?.status === 'alliance'
             ? '#10B981'
             : 'rgba(20, 32, 48, 0.56)';
         ctx.stroke(path);
@@ -3953,6 +4496,8 @@ export class WorldWarEngine {
     // At zoom >= 2.15, overlap culling turns OFF completely so EVERY neighboring nation stays visible.
     const drawCandidates = PROVINCES.filter((p) => this.shouldShowBall(p)).sort((a, b) => {
       const prio = (p: typeof PROVINCES[number]) => {
+        if (this.studyMode && this.studyTroopLabels[p.id]) return 9000 + p.area;
+        if (this.studyMode && this.studyHighlightIds.has(p.id)) return 6500 + p.area;
         if (p.id === this.selectedProvinceId) return 10000;
         if (this.provinces[p.id].ownerId === this.playerNationId) return 5000 + p.area;
         if (MAJOR_POWERS.has(p.id)) return 2500 + p.area;
@@ -4071,24 +4616,33 @@ export class WorldWarEngine {
         ctx.restore();
       }
 
-      // Razor-sharp native-pixel troop badge (compact at mid-zoom so neighbors stay clear)
+      // Razor-sharp native-pixel troop badge (in Study Mode show real-scale historical troop counts)
       const compact = this.zoom >= 1.8 && this.zoom < 3.2;
       const labelY = radius + (compact ? 6 : 8.5);
-      const troopStr = String(Math.floor(pState.troops));
-      ctx.font = compact ? '600 9px "IBM Plex Mono", monospace' : '600 10.5px "IBM Plex Mono", monospace';
-      const bw = Math.max(compact ? 18 : 24, Math.ceil(ctx.measureText(troopStr).width) + (compact ? 7 : 10));
-      const bh = compact ? 12.5 : 15;
-      ctx.fillStyle = isPlayerOwned ? '#0F172A' : '#1E293B';
-      ctx.beginPath();
-      ctx.roundRect(-bw / 2, labelY - bh / 2, bw, bh, compact ? 3 : 4);
-      ctx.fill();
-      ctx.strokeStyle = isPlayerOwned ? '#FACC15' : 'rgba(255,255,255,0.34)';
-      ctx.lineWidth = 1;
-      ctx.stroke();
-      ctx.fillStyle = '#F8FAFC';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(troopStr, 0, labelY + 0.5);
+      const troopStr = this.studyMode
+        ? this.studyTroopLabels[pDef.id] ?? ''
+        : String(Math.floor(pState.troops));
+      if (troopStr) {
+        ctx.font = compact ? '600 9px "IBM Plex Mono", monospace' : '600 10.5px "IBM Plex Mono", monospace';
+        const bw = Math.max(compact ? 18 : 24, Math.ceil(ctx.measureText(troopStr).width) + (compact ? 7 : 10));
+        const bh = compact ? 12.5 : 15;
+        ctx.fillStyle = isPlayerOwned ? '#0F172A' : '#1E293B';
+        ctx.beginPath();
+        ctx.roundRect(-bw / 2, labelY - bh / 2, bw, bh, compact ? 3 : 4);
+        ctx.fill();
+        ctx.strokeStyle =
+          this.studyMode && this.studyWarNations.has(pState.ownerId)
+            ? '#FACC15'
+            : isPlayerOwned
+            ? '#FACC15'
+            : 'rgba(255,255,255,0.34)';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.fillStyle = '#F8FAFC';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(troopStr, 0, labelY + 0.5);
+      }
 
       ctx.restore();
     }
@@ -4266,13 +4820,40 @@ export class WorldWarEngine {
       ctx.restore();
     }
 
+    // Historical frontline arrows behind marching balls in Study Mode
+    if (this.studyMode && this.studyChapter) {
+      for (const atk of this.studyChapter.attacks) {
+        const fromDef = PROVINCE_MAP[atk.from];
+        const toDef = PROVINCE_MAP[atk.to];
+        if (!fromDef || !toDef) continue;
+        const x1 = toScreenX(fromDef.x);
+        const y1 = toScreenY(fromDef.y);
+        const x2 = toScreenX(toDef.x);
+        const y2 = toScreenY(toDef.y);
+        ctx.save();
+        ctx.strokeStyle = this.getNationAccent(atk.owner);
+        ctx.globalAlpha = 0.42;
+        ctx.lineWidth = 2.6;
+        ctx.setLineDash([6, 5]);
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.lineTo(x2, y2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.restore();
+      }
+    }
+
     // Marching Ball Squads (crisp screen pixels)
     for (const sq of this.squads) {
       const t = sq.progress;
       const sx = toScreenX(sq.startX + (sq.endX - sq.startX) * t);
       const sy = toScreenY(sq.startY + (sq.endY - sq.startY) * t);
       const hop = Math.abs(Math.sin(t * Math.PI * 6)) * 6;
-      const r = 10;
+      const r = this.studyMode ? 12 : 10;
+      const sqLabel = this.studyMode
+        ? this.studySquadLabels.get(sq.id) ?? ''
+        : String(sq.troops);
 
       ctx.save();
       ctx.translate(sx, sy - hop);
@@ -4281,14 +4862,16 @@ export class WorldWarEngine {
         tiny: true,
         shadow: true,
       });
-      ctx.font = '700 10px "IBM Plex Mono", monospace';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'bottom';
-      ctx.strokeStyle = '#0F172A';
-      ctx.lineWidth = 3;
-      ctx.strokeText(String(sq.troops), 0, -r - 2);
-      ctx.fillStyle = '#FFFFFF';
-      ctx.fillText(String(sq.troops), 0, -r - 2);
+      if (sqLabel) {
+        ctx.font = '700 10.5px "IBM Plex Mono", monospace';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'bottom';
+        ctx.strokeStyle = '#0F172A';
+        ctx.lineWidth = 3.2;
+        ctx.strokeText(sqLabel, 0, -r - 2);
+        ctx.fillStyle = this.studyMode ? '#FDE047' : '#FFFFFF';
+        ctx.fillText(sqLabel, 0, -r - 2);
+      }
       ctx.restore();
     }
 

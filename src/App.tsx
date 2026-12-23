@@ -12,6 +12,7 @@ import {
   Film,
   FolderOpen,
   Globe,
+  GraduationCap,
   LogOut,
   Maximize2,
   Minus,
@@ -33,8 +34,10 @@ import { CountryBallIcon } from './components/CountryBallIcon';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { OnlineLobbyModal } from './components/OnlineLobbyModal';
 import { SaveSlotsModal } from './components/SaveSlotsModal';
+import { StudyPanel, type LiveStudyTroopEntry } from './components/StudyPanel';
 import { TimelapseModal } from './components/TimelapseModal';
 import { WorldWarEngine } from './game/engine';
+import { getStudyChapters, type StudyScenarioId } from './game/studyData';
 import { auth } from './game/firebase';
 import {
   ACCESSORIES,
@@ -111,6 +114,9 @@ export default function App() {
   const onlineRoomRef = useRef<OnlineRoomDoc | null>(null);
   const hostRtcRef = useRef<HostRtcMesh | null>(null);
   const guestRtcRef = useRef<GuestRtcClient | null>(null);
+  const [studyMode, setStudyMode] = useState<{ scenario: StudyScenarioId; index: number } | null>(null);
+  const [studyAutoPlay, setStudyAutoPlay] = useState(false);
+  const [liveStudyTroops, setLiveStudyTroops] = useState<Record<string, LiveStudyTroopEntry>>({});
 
   const handleSave = (slot?: number) => {
     if (typeof slot !== 'number' && hud && hud.activeSaveSlot === null) {
@@ -220,6 +226,8 @@ export default function App() {
     difficulty: Difficulty
   ) => {
     processedActionIdsRef.current.clear();
+    setStudyAutoPlay(false);
+    setStudyMode(null);
     setShowOnlineLobby(false);
     setOnlineRoom(null);
     setOnlineSession(session);
@@ -469,14 +477,83 @@ export default function App() {
     authUser,
   ]);
 
+  const handleOpenStudy = (scenario?: StudyScenarioId) => {
+    const target: StudyScenarioId =
+      scenario ?? (hud?.scenario === 'ww1' ? 'ww1' : 'ww2');
+    const firstChapter = getStudyChapters(target)[0];
+    setStudyAutoPlay(false);
+    setStudyMode({ scenario: target, index: 0 });
+    engineRef.current?.startStudyMode(target, firstChapter);
+    setLiveStudyTroops(engineRef.current?.getStudyTroopSnapshot() ?? {});
+  };
+
+  const handleChangeStudyScenario = (scenario: StudyScenarioId) => {
+    if (studyMode?.scenario === scenario) return;
+    const firstChapter = getStudyChapters(scenario)[0];
+    setStudyAutoPlay(false);
+    setStudyMode({ scenario, index: 0 });
+    engineRef.current?.applyStudyChapter(firstChapter, scenario);
+    setLiveStudyTroops(engineRef.current?.getStudyTroopSnapshot() ?? {});
+  };
+
+  const handleSelectStudyChapter = (index: number) => {
+    if (!studyMode) return;
+    const list = getStudyChapters(studyMode.scenario);
+    const clamped = Math.max(0, Math.min(list.length - 1, index));
+    setStudyMode({ scenario: studyMode.scenario, index: clamped });
+    engineRef.current?.applyStudyChapter(list[clamped], studyMode.scenario);
+    setLiveStudyTroops(engineRef.current?.getStudyTroopSnapshot() ?? {});
+  };
+
+  const handleExitStudy = () => {
+    setStudyAutoPlay(false);
+    setStudyMode(null);
+    setLiveStudyTroops({});
+    engineRef.current?.exitStudyMode();
+  };
+
+  // Poll live Study Mode troop counts smoothly so StudyPanel numbers drop in sync with map battles
+  useEffect(() => {
+    if (!studyMode) return;
+    const sync = () => {
+      const snap = engineRef.current?.getStudyTroopSnapshot();
+      if (snap) setLiveStudyTroops(snap);
+    };
+    sync();
+    const timer = window.setInterval(sync, 180);
+    return () => window.clearInterval(timer);
+  }, [studyMode]);
+
+  // Auto-advance chapters when studyAutoPlay is enabled
+  useEffect(() => {
+    if (!studyMode || !studyAutoPlay) return;
+    const list = getStudyChapters(studyMode.scenario);
+    if (studyMode.index >= list.length - 1) {
+      setStudyAutoPlay(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      const nextIdx = studyMode.index + 1;
+      if (nextIdx < list.length) {
+        setStudyMode({ scenario: studyMode.scenario, index: nextIdx });
+        engineRef.current?.applyStudyChapter(list[nextIdx], studyMode.scenario);
+        setLiveStudyTroops(engineRef.current?.getStudyTroopSnapshot() ?? {});
+      } else {
+        setStudyAutoPlay(false);
+      }
+    }, 6500);
+    return () => window.clearTimeout(timer);
+  }, [studyMode, studyAutoPlay]);
+
   // Automatically switch to Diplomacy when selecting a foreign country
   useEffect(() => {
+    if (studyMode) return;
     if (!hud?.selectedProvince || hud.state !== 'PLAYING') return;
     const isOwned = hud.selectedProvince.ownerId === hud.playerNationId;
     if (!isOwned && activeTab === 'domestic') {
       setActiveTab('diplomacy');
     }
-  }, [hud?.selectedProvinceId]);
+  }, [hud?.selectedProvinceId, studyMode]);
 
   // Keyboard shortcuts
   useEffect(() => {
@@ -485,6 +562,27 @@ export default function App() {
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
       const engine = engineRef.current;
       if (!engine || !hud) return;
+      if (studyMode) {
+        const list = getStudyChapters(studyMode.scenario);
+        if (e.key === 'ArrowRight' && studyMode.index < list.length - 1) {
+          e.preventDefault();
+          const nextIdx = studyMode.index + 1;
+          setStudyMode({ scenario: studyMode.scenario, index: nextIdx });
+          engine.applyStudyChapter(list[nextIdx], studyMode.scenario);
+        } else if (e.key === 'ArrowLeft' && studyMode.index > 0) {
+          e.preventDefault();
+          const prevIdx = studyMode.index - 1;
+          setStudyMode({ scenario: studyMode.scenario, index: prevIdx });
+          engine.applyStudyChapter(list[prevIdx], studyMode.scenario);
+        } else if (e.key === '+' || e.key === '=') {
+          engine.zoomBy(1.25);
+        } else if (e.key === '-') {
+          engine.zoomBy(1 / 1.25);
+        } else if (e.key === '0') {
+          engine.resetCamera();
+        }
+        return;
+      }
       if (e.key === ' ') {
         if (hud.state === 'PLAYING' || hud.state === 'PAUSED') {
           e.preventDefault();
@@ -504,7 +602,11 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [hud]);
+  }, [hud, studyMode]);
+
+  const studyChapters = studyMode ? getStudyChapters(studyMode.scenario) : null;
+  const activeStudyChapter =
+    studyMode && studyChapters ? studyChapters[studyMode.index] ?? studyChapters[0] : null;
 
   const playerDef = hud ? NATION_MAP[hud.playerNationId] : NATION_MAP['392'];
   const currentScen = hud ? SCENARIOS[hud.scenario] : SCENARIOS.modern;
@@ -530,7 +632,9 @@ export default function App() {
         <button
           type="button"
           onClick={() => {
-            if (onlineSession) {
+            if (studyMode) {
+              handleExitStudy();
+            } else if (onlineSession) {
               void handleLeaveOnlineMatch();
             } else {
               engineRef.current?.returnToTitle();
@@ -551,7 +655,21 @@ export default function App() {
           </span>
         </button>
 
-        {hud && hud.state !== 'TITLE_MENU' ? (
+        {studyMode && activeStudyChapter ? (
+          <div className="hidden md:flex items-center gap-2.5 text-xs text-slate-200 whitespace-nowrap overflow-hidden">
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-400/15 border border-amber-400/40 text-amber-200 font-semibold">
+              <GraduationCap className="w-3.5 h-3.5" />
+              <span>学習モード · {studyMode.scenario === 'ww1' ? '第一次世界大戦' : '第二次世界大戦'}</span>
+            </span>
+            <span className="font-mono tabular-nums text-amber-300 font-semibold">
+              {activeStudyChapter.dateLabel}
+            </span>
+            <span className="text-slate-600" aria-hidden="true">·</span>
+            <span className="text-slate-100 truncate max-w-[260px] lg:max-w-[360px]">
+              {activeStudyChapter.title}
+            </span>
+          </div>
+        ) : hud && hud.state !== 'TITLE_MENU' ? (
           <div className="hidden md:flex items-center gap-3 text-xs font-mono tabular-nums text-slate-200 whitespace-nowrap overflow-hidden">
             <span className="px-1.5 py-0.5 rounded bg-slate-800/80 border border-white/10 text-[10px] font-sans text-slate-300">
               {currentScen.yearLabel}
@@ -591,12 +709,12 @@ export default function App() {
           </div>
         ) : (
           <div className="hidden md:block text-xs text-slate-400 whitespace-nowrap">
-            全{PROVINCES.length}か国の実在世界地図で戦う戦略ゲーム
+            全{PROVINCES.length}か国の実在世界地図で学ぶ歴史学習・外交シミュレーション
           </div>
         )}
 
         <div className="flex items-center gap-2 shrink-0">
-          {hud && (hud.state === 'PLAYING' || hud.state === 'PAUSED') && !onlineSession ? (
+          {!studyMode && hud && (hud.state === 'PLAYING' || hud.state === 'PAUSED') && !onlineSession ? (
             <div className="flex items-center gap-0.5 p-0.5 rounded-lg bg-slate-900 border border-white/10">
               <button
                 type="button"
@@ -631,17 +749,19 @@ export default function App() {
             </div>
           ) : null}
 
-          <button
-            type="button"
-            onClick={() => setShowAchievements(true)}
-            className="w-8 h-8 flex items-center justify-center rounded-lg text-amber-300 hover:text-amber-200 hover:bg-slate-800/80 transition-colors"
-            aria-label="実績・記録"
-            title="実績図鑑・クリア記録"
-          >
-            <Trophy className="w-4 h-4" />
-          </button>
+          {!studyMode ? (
+            <button
+              type="button"
+              onClick={() => setShowAchievements(true)}
+              className="w-8 h-8 flex items-center justify-center rounded-lg text-amber-300 hover:text-amber-200 hover:bg-slate-800/80 transition-colors"
+              aria-label="実績・記録"
+              title="実績図鑑・クリア記録"
+            >
+              <Trophy className="w-4 h-4" />
+            </button>
+          ) : null}
 
-          {hud && hud.state !== 'TITLE_MENU' && hud.timelapseCount > 0 ? (
+          {!studyMode && hud && hud.state !== 'TITLE_MENU' && hud.timelapseCount > 0 ? (
             <button
               type="button"
               onClick={() => setShowTimelapse(true)}
@@ -662,7 +782,16 @@ export default function App() {
             {hud?.muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
           </button>
 
-          {onlineSession ? (
+          {studyMode ? (
+            <button
+              type="button"
+              onClick={handleExitStudy}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg bg-slate-800 hover:bg-slate-700 border border-white/15 text-slate-100 transition-colors whitespace-nowrap"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>タイトルへ戻る</span>
+            </button>
+          ) : onlineSession ? (
             <div className="flex items-center gap-1.5">
               <div className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-sky-500/15 border border-sky-400/40 text-[11px] text-sky-100 whitespace-nowrap">
                 <Globe className="w-3.5 h-3.5 text-sky-300" />
@@ -740,7 +869,17 @@ export default function App() {
       </header>
 
       {/* Mobile resource strip */}
-      {hud && hud.state !== 'TITLE_MENU' ? (
+      {studyMode && activeStudyChapter ? (
+        <div className="md:hidden px-3 py-1.5 bg-[#101c2d] border-b border-white/10 flex items-center justify-between gap-2 text-[11px] shrink-0">
+          <span className="font-mono tabular-nums text-amber-300 font-semibold shrink-0">
+            {activeStudyChapter.dateLabel}
+          </span>
+          <span className="text-slate-100 truncate">{activeStudyChapter.title}</span>
+          <span className="font-mono text-slate-400 shrink-0">
+            {studyMode.index + 1}/{getStudyChapters(studyMode.scenario).length}
+          </span>
+        </div>
+      ) : hud && hud.state !== 'TITLE_MENU' ? (
         <div className="md:hidden px-3 py-1.5 bg-[#101c2d] border-b border-white/10 flex items-center justify-between text-[11px] font-mono tabular-nums shrink-0">
           <span>
             <span className="text-slate-400 font-sans mr-1">資金</span>
@@ -858,6 +997,27 @@ export default function App() {
             </div>
           ) : null}
 
+          {/* Single-player Paused Badge */}
+          {!studyMode && hud && hud.state === 'PAUSED' ? (
+            <div className="absolute top-3 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2.5 px-4 py-2 rounded-full bg-[#101c2d]/92 backdrop-blur-sm border border-amber-400/50 shadow-xl">
+              <Pause className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+              <span className="text-xs font-semibold text-amber-100 whitespace-nowrap">
+                一時停止中
+              </span>
+              <span className="hidden sm:inline text-[10px] text-slate-400 whitespace-nowrap">
+                （Spaceで再開）
+              </span>
+              <button
+                type="button"
+                onClick={() => engineRef.current?.togglePause()}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-amber-400 hover:bg-amber-300 text-slate-950 text-[11px] font-bold transition-colors whitespace-nowrap"
+              >
+                <Play className="w-3 h-3 fill-current" />
+                <span>再開</span>
+              </button>
+            </div>
+          ) : null}
+
           {/* Achievement Unlocked Toast */}
           {hud && hud.latestAchievement ? (
             <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-40 flex items-center gap-2.5 px-4 py-2 rounded-xl bg-[#101c2d]/95 border border-amber-400/70 shadow-2xl">
@@ -896,7 +1056,7 @@ export default function App() {
             <div className="absolute inset-0 z-30 flex items-center justify-center bg-[#091220]/64 backdrop-blur-[2px] p-3 sm:p-4 overflow-y-auto">
               <div className="w-full max-w-3xl bg-[#101c2d]/94 border border-white/15 rounded-2xl p-5 sm:p-6 shadow-2xl text-center my-auto">
                 <p className="text-[11px] tracking-[0.22em] text-amber-300 mb-1">
-                  全{PROVINCES.length}か国・4時代シナリオ対応ストラテジー
+                  全{PROVINCES.length}か国・WW1/WW2学習モード＆4時代シミュレーション
                 </p>
                 <h1
                   className="text-2xl sm:text-3xl font-bold tracking-wider text-slate-50 mb-2"
@@ -1079,6 +1239,14 @@ export default function App() {
                       <Globe className="w-4 h-4" />
                       <span>オンライン対戦（5サーバー）</span>
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => handleOpenStudy()}
+                      className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold rounded-xl bg-amber-400 hover:bg-amber-300 active:scale-[0.98] text-slate-950 shadow-lg transition-all whitespace-nowrap"
+                    >
+                      <GraduationCap className="w-4 h-4" />
+                      <span>学習モード（WW1・WW2）</span>
+                    </button>
                   </div>
                   {hud.stats.bestWinSeconds !== null ? (
                     <div className="text-[11px] text-slate-400 font-mono tabular-nums">
@@ -1250,8 +1418,24 @@ export default function App() {
           ) : null}
         </main>
 
-        {/* Command Panel */}
-        {hud && hud.state !== 'TITLE_MENU' ? (
+        {/* Command / Study Panel */}
+        {studyMode && studyChapters ? (
+          <StudyPanel
+            scenario={studyMode.scenario}
+            chapterIndex={studyMode.index}
+            chapters={studyChapters}
+            liveTroops={liveStudyTroops}
+            autoPlay={studyAutoPlay}
+            onChangeScenario={handleChangeStudyScenario}
+            onSelectChapter={handleSelectStudyChapter}
+            onReplay={() => {
+              engineRef.current?.replayStudyChapter();
+              setLiveStudyTroops(engineRef.current?.getStudyTroopSnapshot() ?? {});
+            }}
+            onToggleAutoPlay={() => setStudyAutoPlay((prev) => !prev)}
+            onExit={handleExitStudy}
+          />
+        ) : hud && hud.state !== 'TITLE_MENU' && hud.state !== 'PAUSED' ? (
           <CommandPanel
             hud={hud}
             activeTab={activeTab}

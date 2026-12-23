@@ -21,6 +21,23 @@ const MERGE_INTO_NEIGHBOR: Record<string, string> = {
   '499': '688', // Montenegro -> Serbia
   '807': '688', // North Macedonia -> Serbia
   '008': '300', // Albania -> Greece
+  '020': '250', // Andorra -> France
+  '492': '250', // Monaco -> France
+  '674': '380', // San Marino -> Italy
+  '336': '380', // Vatican -> Italy
+  '438': '040', // Liechtenstein -> Austria
+  '702': '458', // Singapore -> Malaysia
+  '344': '156', // Hong Kong -> China
+  '446': '156', // Macao -> China
+};
+
+// Territories in world-atlas/countries-50m.json that have no numeric ISO id
+// Merge them into neighboring countries so land renders cleanly without lakes/gaps
+const MERGE_BY_NAME_INTO_NEIGHBOR: Record<string, string> = {
+  Somaliland: '706', // Somaliland -> Somalia
+  Kosovo: '688', // Kosovo -> Serbia
+  'N. Cyprus': '196', // Northern Cyprus -> Cyprus
+  'Siachen Glacier': '356', // Siachen Glacier -> India
 };
 
 // Extra strategic sea links (strait crossings & trans-oceanic routes)
@@ -193,11 +210,18 @@ const PROVINCES_LIST: BuiltProvince[] = [];
 const ID_TO_INDEX = new Map<string, number>();
 const VALID_IDS = new Set<string>();
 
+function getMergedTargetId(feat: (typeof allFeatures)[number]): string | undefined {
+  const rawId = feat.id !== undefined ? String(feat.id).padStart(3, '0') : '';
+  if (rawId && MERGE_INTO_NEIGHBOR[rawId]) return MERGE_INTO_NEIGHBOR[rawId];
+  const name = feat.properties?.name;
+  if (name && MERGE_BY_NAME_INTO_NEIGHBOR[name]) return MERGE_BY_NAME_INTO_NEIGHBOR[name];
+  return undefined;
+}
+
 // Track which child TopoJSON geometries merge into each parent country ID
 const MERGED_CHILDREN = new Map<string, number[]>();
 allFeatures.forEach((feat, idx) => {
-  const rawId = feat.id !== undefined ? String(feat.id).padStart(3, '0') : '';
-  const target = MERGE_INTO_NEIGHBOR[rawId];
+  const target = getMergedTargetId(feat);
   if (target) {
     const list = MERGED_CHILDREN.get(target) ?? [];
     list.push(idx);
@@ -213,7 +237,7 @@ const BEST_FEATURE_BY_ID = new Map<
 >();
 allFeatures.forEach((feat, idx) => {
   const rawId = feat.id !== undefined ? String(feat.id).padStart(3, '0') : '';
-  if (!rawId || SKIP_IDS.has(rawId) || MERGE_INTO_NEIGHBOR[rawId]) return;
+  if (!rawId || SKIP_IDS.has(rawId) || getMergedTargetId(feat)) return;
   if (!COUNTRY_META[rawId]) return;
   const area = pathGen.area(feat);
   const existing = BEST_FEATURE_BY_ID.get(rawId);
@@ -312,9 +336,11 @@ for (const prov of PROVINCES) {
   for (const srcIdx of allIdxs) {
     const nbs = allNeighborIndices[srcIdx] ?? [];
     for (const nbIdx of nbs) {
-      const rawNb = allFeatures[nbIdx]?.id;
+      const nbFeat = allFeatures[nbIdx];
+      if (!nbFeat) continue;
+      const rawNb = nbFeat.id;
       const rawNbId = rawNb !== undefined ? String(rawNb).padStart(3, '0') : '';
-      const nbId = MERGE_INTO_NEIGHBOR[rawNbId] ?? rawNbId;
+      const nbId = getMergedTargetId(nbFeat) ?? rawNbId;
       if (nbId && VALID_IDS.has(nbId) && nbId !== prov.id) {
         set.add(nbId);
       }
