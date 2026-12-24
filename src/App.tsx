@@ -7,6 +7,7 @@ import { useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   Check,
+  ChevronDown,
   Crown,
   FastForward,
   Film,
@@ -27,6 +28,7 @@ import {
   Users,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import { AchievementsModal } from './components/AchievementsModal';
 import { CommandPanel } from './components/CommandPanel';
@@ -121,6 +123,8 @@ export default function App() {
   const [showRespawnPicker, setShowRespawnPicker] = useState(false);
   const [respawnQuery, setRespawnQuery] = useState('');
   const [respawnBusy, setRespawnBusy] = useState(false);
+  const [showOnlinePlayers, setShowOnlinePlayers] = useState(false);
+  const onlinePlayersMenuRef = useRef<HTMLDivElement | null>(null);
 
   const handleSave = (slot?: number) => {
     if (typeof slot !== 'number' && hud && hud.activeSaveSlot === null) {
@@ -188,6 +192,27 @@ export default function App() {
     onlineRoomRef.current = onlineRoom;
   }, [onlineRoom]);
 
+  useEffect(() => {
+    if (!showOnlinePlayers) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (
+        onlinePlayersMenuRef.current &&
+        !onlinePlayersMenuRef.current.contains(e.target as Node)
+      ) {
+        setShowOnlinePlayers(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowOnlinePlayers(false);
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [showOnlinePlayers]);
+
   const handleLeaveOnlineMatch = async () => {
     const current = onlineSession;
     const wasHost = Boolean(
@@ -202,6 +227,7 @@ export default function App() {
     setOnlineSession(null);
     setOnlineRoom(null);
     setOnlinePlayers([]);
+    setShowOnlinePlayers(false);
     processedActionIdsRef.current.clear();
     hostRtcRef.current?.destroy();
     hostRtcRef.current = null;
@@ -872,17 +898,148 @@ export default function App() {
             </button>
           ) : onlineSession ? (
             <div className="flex items-center gap-1.5">
-              <div className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-sky-500/15 border border-sky-400/40 text-[11px] text-sky-100 whitespace-nowrap">
-                <Globe className="w-3.5 h-3.5 text-sky-300" />
-                <span>{onlineSession.roomName}</span>
-                <span className="text-slate-400">·</span>
-                <Users className="w-3 h-3 text-sky-300" />
-                <span>{Math.max(1, onlinePlayers.length)}人</span>
-                {onlineSession.isHost ? (
-                  <span className="inline-flex items-center gap-0.5 text-amber-300 font-semibold">
-                    <Crown className="w-3 h-3" />
-                    ホスト
-                  </span>
+              <div ref={onlinePlayersMenuRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() => setShowOnlinePlayers((prev) => !prev)}
+                  title="参加プレイヤーと担当国の一覧を表示"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/40 text-[11px] text-sky-100 whitespace-nowrap transition-colors"
+                >
+                  <Globe className="w-3.5 h-3.5 text-sky-300" />
+                  <span className="hidden sm:inline">{onlineSession.roomName}</span>
+                  <span className="hidden sm:inline text-slate-400">·</span>
+                  <Users className="w-3 h-3 text-sky-300" />
+                  <span>{Math.max(1, onlinePlayers.length)}人</span>
+                  {onlineSession.isHost ? (
+                    <span className="hidden sm:inline-flex items-center gap-0.5 text-amber-300 font-semibold">
+                      <Crown className="w-3 h-3" />
+                      ホスト
+                    </span>
+                  ) : null}
+                  <ChevronDown
+                    className={`w-3 h-3 text-sky-300 transition-transform ${
+                      showOnlinePlayers ? 'rotate-180' : ''
+                    }`}
+                  />
+                </button>
+
+                {showOnlinePlayers ? (
+                  <div className="absolute right-0 mt-1.5 w-72 max-w-[calc(100vw-1.5rem)] rounded-xl bg-slate-900/95 backdrop-blur-md border border-sky-400/35 shadow-2xl overflow-hidden z-50">
+                    <div className="flex items-center justify-between px-3 py-2 border-b border-white/10 bg-slate-950/60">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-sky-100">
+                        <Users className="w-3.5 h-3.5 text-sky-300" />
+                        <span>参加プレイヤー（{Math.max(1, onlinePlayers.length)}人）</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setShowOnlinePlayers(false)}
+                        className="p-0.5 rounded hover:bg-white/10 text-slate-400 hover:text-white transition-colors"
+                        aria-label="閉じる"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <div className="max-h-72 overflow-y-auto divide-y divide-white/5">
+                      {[...onlinePlayers]
+                        .sort((a, b) => {
+                          const aHost = a.uid === onlineRoom?.hostUid ? 1 : 0;
+                          const bHost = b.uid === onlineRoom?.hostUid ? 1 : 0;
+                          if (aHost !== bHost) return bHost - aHost;
+                          const aMe = a.uid === onlineSession.myUid ? 1 : 0;
+                          const bMe = b.uid === onlineSession.myUid ? 1 : 0;
+                          if (aMe !== bMe) return bMe - aMe;
+                          return a.joinedAtMs - b.joinedAtMs;
+                        })
+                        .map((pl) => {
+                          const isMe = pl.uid === onlineSession.myUid;
+                          const isHostPlayer = pl.uid === onlineRoom?.hostUid;
+                          const scenId = onlineRoom?.scenario ?? hud?.scenario ?? 'modern';
+                          const nationName =
+                            SCENARIOS[scenId]?.nationNameOverrides[pl.nationId] ??
+                            NATION_MAP[pl.nationId]?.name ??
+                            pl.nationId;
+                          const liveInfo = hud?.activeNations.find((an) => an.id === pl.nationId);
+                          const isEliminated = liveInfo ? liveInfo.eliminated : false;
+                          const status = !isMe && liveInfo ? liveInfo.status : null;
+                          const statusMeta =
+                            status === 'alliance'
+                              ? { label: '同盟', cls: 'bg-emerald-500/20 text-emerald-200 border-emerald-400/35' }
+                              : status === 'war'
+                              ? { label: '戦争', cls: 'bg-rose-500/20 text-rose-200 border-rose-400/35' }
+                              : status === 'nap'
+                              ? { label: '不可侵', cls: 'bg-sky-500/20 text-sky-200 border-sky-400/35' }
+                              : null;
+
+                          return (
+                            <button
+                              key={pl.uid}
+                              type="button"
+                              onClick={() => {
+                                engineRef.current?.selectProvinceById(pl.nationId, true);
+                                setShowOnlinePlayers(false);
+                              }}
+                              className={`w-full flex items-center gap-2.5 px-3 py-2 text-left transition-colors hover:bg-white/5 ${
+                                isMe ? 'bg-sky-500/10' : ''
+                              }`}
+                            >
+                              <CountryBallIcon
+                                flagId={pl.nationId}
+                                size={26}
+                                mood={isEliminated ? 'hurt' : 'calm'}
+                                accessory={
+                                  pl.accessory && pl.accessory in ACCESSORIES
+                                    ? (pl.accessory as AccessoryId)
+                                    : null
+                                }
+                              />
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1 flex-wrap">
+                                  <span className="text-xs font-semibold text-white truncate max-w-[115px]">
+                                    {pl.displayName || 'プレイヤー'}
+                                  </span>
+                                  {isHostPlayer ? (
+                                    <span className="inline-flex items-center gap-0.5 px-1 py-0.2 rounded bg-amber-500/20 border border-amber-400/40 text-[9px] font-semibold text-amber-200">
+                                      <Crown className="w-2.5 h-2.5" />
+                                      ホスト
+                                    </span>
+                                  ) : null}
+                                  {isMe ? (
+                                    <span className="px-1 py-0.2 rounded bg-sky-500/25 border border-sky-400/40 text-[9px] font-semibold text-sky-200">
+                                      あなた
+                                    </span>
+                                  ) : null}
+                                  {isEliminated ? (
+                                    <span className="px-1 py-0.2 rounded bg-slate-600/40 border border-white/15 text-[9px] text-slate-300">
+                                      脱落
+                                    </span>
+                                  ) : null}
+                                </div>
+                                <div className="flex items-center justify-between gap-2 mt-0.5">
+                                  <span className="text-[11px] text-slate-300 truncate">
+                                    {nationName}
+                                  </span>
+                                  {liveInfo && !isEliminated ? (
+                                    <span className="text-[10px] font-mono text-slate-400 shrink-0">
+                                      {liveInfo.provinces}領 · {liveInfo.troops}兵
+                                    </span>
+                                  ) : null}
+                                </div>
+                              </div>
+                              {statusMeta ? (
+                                <span
+                                  className={`px-1.5 py-0.5 rounded border text-[9px] font-semibold shrink-0 ${statusMeta.cls}`}
+                                >
+                                  {statusMeta.label}
+                                </span>
+                              ) : null}
+                            </button>
+                          );
+                        })}
+                    </div>
+                    <div className="px-3 py-1.5 border-t border-white/5 bg-slate-950/50 text-[10px] text-slate-400">
+                      クリックするとその国の首都・領地へ移動します
+                    </div>
+                  </div>
                 ) : null}
               </div>
               <button
