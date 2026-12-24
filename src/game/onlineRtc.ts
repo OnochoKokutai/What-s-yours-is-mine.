@@ -13,6 +13,8 @@ export interface RtcSquadEvent {
   troops: number;
   speed: number;
   isReinforce: boolean;
+  unitType?: string;
+  unitTier?: number;
 }
 
 export interface RtcShellEvent {
@@ -24,7 +26,8 @@ export interface RtcShellEvent {
   endY: number;
   targetProvinceId: string;
   duration: number;
-  kind: 'artillery' | 'nuke';
+  kind: 'artillery' | 'nuke' | 'bomber';
+  tier?: number;
 }
 
 export type RtcRealtimeEvent =

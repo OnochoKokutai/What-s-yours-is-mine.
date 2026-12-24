@@ -106,7 +106,8 @@ export type OnlineActionType =
   | 'peace'
   | 'annex'
   | 'callAlly'
-  | 'pingAlly';
+  | 'pingAlly'
+  | 'cede';
 
 export interface OnlineActionDoc {
   id: string;
@@ -129,6 +130,8 @@ export interface CompactProvinceSnapshot {
   d: number; // fortLv
   m: number; // morale
   c: number; // isCapital (1 or 0)
+  r?: number; // packed per-province unit research (4x2 bits)
+  rp?: string; // active research progress e.g. "b1:6.5:8"
 }
 
 export interface CompactSquadSnapshot {
@@ -139,6 +142,8 @@ export interface CompactSquadSnapshot {
   p: number;  // progress (0..1)
   s: number;  // speed (progress/sec)
   r: number;  // isReinforce (1 or 0)
+  u?: string; // unit short code ('b'|'s'|'f'|'p')
+  lv?: number; // unit tier (1..3)
 }
 
 export interface CompactShellSnapshot {
@@ -148,7 +153,8 @@ export interface CompactShellSnapshot {
   oy: number; // startY
   p: number;  // progress (0..1)
   d: number;  // duration (sec)
-  k: number;  // kind (1 = nuke, 0 = artillery)
+  k: number;  // kind (0 = artillery, 1 = nuke, 2 = bomber)
+  lv?: number; // bomber tier (1..3)
 }
 
 export interface CompactNationSnapshot {
@@ -158,8 +164,15 @@ export interface CompactNationSnapshot {
   df: number; // defenseLv
   sp: number; // speedLv
   el: number; // eliminated (1 or 0)
+  pp?: number; // political power
+  pl?: string; // packed politics state
+  st?: number; // stability (0..100)
+  ws?: number; // war support (0..100)
+  fc?: string; // packed focus state
+  jf?: string; // packed war justifications
+  wt?: number; // world tension (0..100, carried on host/first nation)
   q?: CompactSquadSnapshot[]; // active marching squads owned by this nation
-  h?: CompactShellSnapshot[]; // active artillery/nuke shells fired by this nation
+  h?: CompactShellSnapshot[]; // active artillery/nuke/bomber shells fired by this nation
 }
 
 export interface OnlineWorldSnapshot {

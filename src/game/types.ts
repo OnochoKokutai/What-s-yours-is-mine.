@@ -1,3 +1,17 @@
+import type {
+  ActiveProvinceResearch,
+  ProvinceResearch,
+  ResearchTier,
+  ResearchUnitType,
+  UnitType,
+} from './unitResearch';
+import type {
+  ActiveFocusState,
+  FocusId,
+  WarJustificationState,
+} from './hoiSystems';
+import type { NationPoliticsState, PoliticsModifiers } from './politics';
+
 export type GameState = 'TITLE_MENU' | 'PLAYING' | 'PAUSED' | 'VICTORY' | 'DEFEAT';
 
 export type Difficulty = 'easy' | 'normal' | 'hard';
@@ -10,7 +24,7 @@ export type DiplomaticStatus = 'neutral' | 'war' | 'nap' | 'alliance';
 
 export type AiPersonality = 'aggressive' | 'defensive' | 'merchant' | 'diplomatic';
 
-export type CommandTab = 'domestic' | 'military' | 'diplomacy';
+export type CommandTab = 'domestic' | 'military' | 'research' | 'diplomacy';
 
 export type BallMood = 'calm' | 'angry' | 'happy' | 'worried' | 'hurt';
 
@@ -72,6 +86,9 @@ export interface ProvinceState {
   moodTimer: number;
   lastMood: BallMood;
   captureFlash: number;
+  research?: ProvinceResearch;
+  activeResearch?: ActiveProvinceResearch | null;
+  supplied?: boolean;
 }
 
 export interface NationTech {
@@ -84,6 +101,13 @@ export interface NationState {
   id: string;
   gold: number;
   food: number;
+  politicalPower?: number;
+  politics?: NationPoliticsState;
+  stability?: number;
+  warSupport?: number;
+  completedFocuses?: FocusId[];
+  activeFocus?: ActiveFocusState | null;
+  warJustifications?: WarJustificationState[];
   tech: NationTech;
   eliminated: boolean;
   aiTimer: number;
@@ -110,6 +134,8 @@ export interface MarchingSquad {
   endX: number;
   endY: number;
   isReinforce: boolean;
+  unitType?: UnitType;
+  unitTier?: ResearchTier;
 }
 
 export interface ArtilleryShell {
@@ -123,7 +149,8 @@ export interface ArtilleryShell {
   progress: number;
   duration: number;
   damage: number;
-  kind?: 'artillery' | 'nuke';
+  kind?: 'artillery' | 'nuke' | 'bomber';
+  tier?: ResearchTier;
 }
 
 export interface SpeechBubble {
@@ -322,4 +349,32 @@ export interface HudSnapshot {
   meta: GameMetaData;
   latestAchievement: AchievementDef | null;
   latestAccessory: AccessoryDef | null;
+  selectedUnitType: UnitType;
+  lastOwnedProvinceId: string | null;
+  isSelectedAdjacentToPlayer: boolean;
+  playerPP: number;
+  playerPPRate: number;
+  playerPolitics: NationPoliticsState;
+  playerPoliticsMods: PoliticsModifiers;
+  playerAtWar: boolean;
+  hasActiveResearch: boolean;
+  hasLowMoraleProvince: boolean;
+  worldTension: number;
+  playerStability: number;
+  playerWarSupport: number;
+  playerCompletedFocuses: FocusId[];
+  playerActiveFocus: ActiveFocusState | null;
+  playerWarJustifications: WarJustificationState[];
+  selectedProvinceSupplied: boolean;
+  unsuppliedPlayerProvinces: number;
+  unitLaunchOptions: Record<
+    ResearchUnitType,
+    { provinceId: string; provinceName: string; tier: 1 | 2 | 3; inRange: boolean } | null
+  >;
+  researchedProvinces: Array<{
+    id: string;
+    name: string;
+    research: ProvinceResearch;
+    activeResearch: ActiveProvinceResearch | null;
+  }>;
 }

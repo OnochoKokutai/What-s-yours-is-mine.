@@ -51,6 +51,7 @@ import {
   claimRoomHost,
   deleteProcessedAction,
   finishRoomMatch,
+  joinOrUpdatePlayer,
   leaveRoomPlayer,
   publishWorldSnapshot,
   resetRoomToLobby,
@@ -117,6 +118,9 @@ export default function App() {
   const [studyMode, setStudyMode] = useState<{ scenario: StudyScenarioId; index: number } | null>(null);
   const [studyAutoPlay, setStudyAutoPlay] = useState(false);
   const [liveStudyTroops, setLiveStudyTroops] = useState<Record<string, LiveStudyTroopEntry>>({});
+  const [showRespawnPicker, setShowRespawnPicker] = useState(false);
+  const [respawnQuery, setRespawnQuery] = useState('');
+  const [respawnBusy, setRespawnBusy] = useState(false);
 
   const handleSave = (slot?: number) => {
     if (typeof slot !== 'number' && hud && hud.activeSaveSlot === null) {
@@ -217,6 +221,41 @@ export default function App() {
       } catch {
         // ignore leave cleanup error
       }
+    }
+  };
+
+  const handleReselectSurvivingNation = async (nationId: string) => {
+    const engine = engineRef.current;
+    if (!engine || respawnBusy) return;
+    setRespawnBusy(true);
+    try {
+      const ok = engine.switchPlayerNation(nationId);
+      if (!ok) return;
+      setShowRespawnPicker(false);
+      setRespawnQuery('');
+      if (onlineSession) {
+        setOnlineSession((prev) => (prev ? { ...prev, myNationId: nationId } : prev));
+        const me = onlinePlayersRef.current.find((p) => p.uid === onlineSession.myUid);
+        const displayName =
+          me?.displayName ||
+          (typeof window !== 'undefined'
+            ? window.localStorage.getItem('countryballs_online_name')
+            : null) ||
+          'プレイヤー';
+        const accessory = hud ? getDisplayedAccessory(hud.meta, nationId) ?? '' : '';
+        try {
+          await joinOrUpdatePlayer(onlineSession.roomId, {
+            displayName,
+            nationId,
+            accessory,
+            ready: true,
+          });
+        } catch {
+          // non-fatal sync retry on next heartbeat
+        }
+      }
+    } finally {
+      setRespawnBusy(false);
     }
   };
 
@@ -677,6 +716,20 @@ export default function App() {
             <span className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${defconStyle}`}>
               DEFCON {hud.defcon}
             </span>
+            <span
+              title="世界緊張度（85%以上で宣戦正当化なしに即開戦可能）"
+              className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${
+                hud.worldTension >= 85
+                  ? 'bg-rose-500/20 border-rose-400/60 text-rose-200'
+                  : hud.worldTension >= 60
+                  ? 'bg-orange-500/18 border-orange-400/50 text-orange-200'
+                  : hud.worldTension >= 35
+                  ? 'bg-amber-500/15 border-amber-400/40 text-amber-200'
+                  : 'bg-slate-800/80 border-white/10 text-slate-300'
+              }`}
+            >
+              緊張 {hud.worldTension}%
+            </span>
             <span>
               <span className="text-slate-400 font-sans mr-1">資金</span>
               <span className="text-amber-300 font-semibold">{hud.playerGold.toLocaleString()}</span>
@@ -688,22 +741,48 @@ export default function App() {
               <span className="text-emerald-300 font-semibold">{hud.playerFood.toLocaleString()}</span>
             </span>
             <span className="text-slate-700" aria-hidden="true">·</span>
+            <span title={`政治力 ${hud.playerPP}（+${hud.playerPPRate}/秒）`}>
+              <span className="text-slate-400 font-sans mr-1">政治</span>
+              <span className="text-violet-300 font-semibold">{hud.playerPP}</span>
+              <span className="text-violet-300/80 text-[10px] ml-0.5">+{hud.playerPPRate}</span>
+            </span>
+            <span className="hidden xl:inline text-slate-700" aria-hidden="true">·</span>
+            <span className="hidden xl:inline" title="安定度 / 戦争協力度">
+              <span className="text-slate-400 font-sans mr-1">安定</span>
+              <span className="text-emerald-300 font-semibold">{hud.playerStability}%</span>
+              <span className="text-slate-500 mx-1">/</span>
+              <span className="text-slate-400 font-sans mr-1">協力</span>
+              <span className="text-orange-300 font-semibold">{hud.playerWarSupport}%</span>
+            </span>
+            <span className="text-slate-700" aria-hidden="true">·</span>
             <span>
               <span className="text-slate-400 font-sans mr-1">兵力</span>
               <span className="text-sky-300 font-semibold">{hud.playerTotalTroops}</span>
             </span>
             <span className="text-slate-700" aria-hidden="true">·</span>
-            <span title={`自国 ${hud.playerProvinces}領 + 同盟 ${hud.alliedProvinces}領 / 目標 ${hud.conquestTarget}領`}>
-              <span className="text-slate-400 font-sans mr-1">陣営</span>
-              <span className="text-emerald-200 font-semibold">
-                {hud.playerProvinces + hud.alliedProvinces}/{hud.conquestTarget}
+            <span
+              title={
+                onlineSession
+                  ? `全領土制圧で勝利：自国 ${hud.playerProvinces}領 / 全${hud.conquestTarget}領`
+                  : `自国 ${hud.playerProvinces}領 + 同盟 ${hud.alliedProvinces}領 / 目標 ${hud.conquestTarget}領`
+              }
+            >
+              <span className="text-slate-400 font-sans mr-1">
+                {onlineSession ? '制圧' : '陣営'}
               </span>
-              {hud.alliedProvinces > 0 ? (
+              <span className="text-emerald-200 font-semibold">
+                {onlineSession
+                  ? `${hud.playerProvinces}/${hud.conquestTarget}`
+                  : `${hud.playerProvinces + hud.alliedProvinces}/${hud.conquestTarget}`}
+              </span>
+              {!onlineSession && hud.alliedProvinces > 0 ? (
                 <span className="text-emerald-400/80 text-[10px] ml-1">
                   (自{hud.playerProvinces}+同{hud.alliedProvinces})
                 </span>
               ) : (
-                <span className="text-slate-500 text-[11px] ml-1">(全{hud.totalProvinces})</span>
+                <span className="text-slate-500 text-[11px] ml-1">
+                  {onlineSession ? '(全領)' : `(全${hud.totalProvinces})`}
+                </span>
               )}
             </span>
           </div>
@@ -890,12 +969,34 @@ export default function App() {
             <span className="text-emerald-300">{hud.playerFood}</span>
           </span>
           <span>
+            <span className="text-slate-400 font-sans mr-1">政治</span>
+            <span className="text-violet-300">{hud.playerPP}</span>
+          </span>
+          <span>
             <span className="text-slate-400 font-sans mr-1">兵力</span>
             <span className="text-sky-300">{hud.playerTotalTroops}</span>
           </span>
           <span>
-            <span className="text-slate-400 font-sans mr-1">陣営</span>
-            {hud.playerProvinces + hud.alliedProvinces}/{hud.conquestTarget}
+            <span className="text-slate-400 font-sans mr-0.5">緊張</span>
+            <span
+              className={
+                hud.worldTension >= 85
+                  ? 'text-rose-300'
+                  : hud.worldTension >= 60
+                  ? 'text-orange-300'
+                  : 'text-amber-300'
+              }
+            >
+              {hud.worldTension}%
+            </span>
+          </span>
+          <span>
+            <span className="text-slate-400 font-sans mr-0.5">
+              {onlineSession ? '制圧' : '陣営'}
+            </span>
+            {onlineSession
+              ? `${hud.playerProvinces}/${hud.conquestTarget}`
+              : `${hud.playerProvinces + hud.alliedProvinces}/${hud.conquestTarget}`}
           </span>
         </div>
       ) : null}
@@ -1365,27 +1466,164 @@ export default function App() {
                     </button>
                   </>
                 ) : (
-                  <>
+                  <div className="space-y-2">
+                    {hud.state === 'DEFEAT' &&
+                    hud.activeNations.some((n) => !n.eliminated && n.provinces > 0) ? (
+                      <button
+                        type="button"
+                        onClick={() => setShowRespawnPicker(true)}
+                        className="inline-flex items-center gap-2 px-7 py-2.5 text-sm font-semibold rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 transition-colors"
+                      >
+                        <Globe className="w-4 h-4" />
+                        <span>残っている国を選んで続行</span>
+                      </button>
+                    ) : null}
+                    <div>
+                      <button
+                        type="button"
+                        onClick={() => engineRef.current?.startGame()}
+                        className="inline-flex items-center gap-2 px-7 py-2.5 text-sm font-semibold rounded-xl bg-[#C83E2B] hover:bg-[#b53523] text-white transition-colors"
+                      >
+                        <RotateCcw className="w-4 h-4" />
+                        <span>もう一度プレイ</span>
+                      </button>
+                    </div>
                     <button
                       type="button"
-                      onClick={() => engineRef.current?.startGame()}
-                      className="inline-flex items-center gap-2 px-7 py-2.5 text-sm font-semibold rounded-xl bg-[#C83E2B] hover:bg-[#b53523] text-white transition-colors"
-                    >
-                      <RotateCcw className="w-4 h-4" />
-                      <span>もう一度プレイ</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => engineRef.current?.returnToTitle()}
-                      className="block mx-auto mt-3 text-xs text-slate-300 hover:text-white transition-colors"
+                      onClick={() => {
+                        setShowRespawnPicker(false);
+                        engineRef.current?.returnToTitle();
+                      }}
+                      className="block mx-auto mt-1 text-xs text-slate-300 hover:text-white transition-colors"
                     >
                       時代・国を選び直す
                     </button>
-                  </>
+                  </div>
                 )}
               </div>
             </div>
           ) : null}
+
+          {/* SURVIVING NATION RESELECT OVERLAY (Online elimination OR Single-player continue) */}
+          {(() => {
+            const isOnlineEliminated = Boolean(
+              onlineSession &&
+                onlineRoom?.status !== 'finished' &&
+                hud &&
+                hud.state === 'PLAYING' &&
+                hud.playerProvinces === 0
+            );
+            const open = Boolean(hud && !studyMode && (isOnlineEliminated || showRespawnPicker));
+            if (!open || !hud) return null;
+
+            const now = Date.now();
+            const takenByOthers = new Set(
+              onlineSession
+                ? onlinePlayers
+                    .filter(
+                      (p) =>
+                        p.uid !== onlineSession.myUid &&
+                        p.isOnline &&
+                        now - p.lastSeenMs < 45000
+                    )
+                    .map((p) => p.nationId)
+                : []
+            );
+            const q = respawnQuery.trim().toLowerCase();
+            const surviving = hud.activeNations
+              .filter((n) => !n.eliminated && n.provinces > 0)
+              .filter((n) => !q || n.name.toLowerCase().includes(q))
+              .sort((a, b) => b.provinces - a.provinces || b.troops - a.troops);
+
+            return (
+              <div className="absolute inset-0 z-40 flex items-center justify-center bg-[#091220]/82 backdrop-blur-sm p-4">
+                <div className="w-full max-w-2xl bg-[#101c2d] border border-white/15 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[84vh]">
+                  <div className="px-5 py-4 border-b border-white/10 text-center space-y-1">
+                    <p className="text-[11px] tracking-[0.2em] text-rose-400 font-semibold">
+                      国家滅亡
+                    </p>
+                    <h2 className="text-lg font-bold text-slate-50">
+                      残っている国を選んで再参戦
+                    </h2>
+                    <p className="text-xs text-slate-400">
+                      滅亡した国は表示されません（生存 {surviving.length}か国）
+                    </p>
+                  </div>
+
+                  <div className="px-5 py-3 border-b border-white/10">
+                    <input
+                      type="text"
+                      value={respawnQuery}
+                      onChange={(e) => setRespawnQuery(e.target.value)}
+                      placeholder="国名で検索..."
+                      className="w-full px-3 py-2 rounded-lg bg-slate-950/70 border border-white/15 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-400"
+                    />
+                  </div>
+
+                  <div className="p-4 overflow-y-auto flex-1 min-h-0">
+                    {surviving.length === 0 ? (
+                      <div className="py-8 text-center text-xs text-slate-400">
+                        該当する生存国がありません
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                        {surviving.map((n) => {
+                          const isTaken = takenByOthers.has(n.id);
+                          return (
+                            <button
+                              key={n.id}
+                              type="button"
+                              disabled={isTaken || respawnBusy}
+                              onClick={() => void handleReselectSurvivingNation(n.id)}
+                              className={`flex items-center gap-2.5 p-2.5 rounded-xl border text-left transition-all ${
+                                isTaken
+                                  ? 'bg-slate-900/40 border-white/5 opacity-45 cursor-not-allowed'
+                                  : 'bg-slate-900/75 border-white/12 hover:border-sky-400 hover:bg-slate-800/80'
+                              }`}
+                            >
+                              <CountryBallIcon flagId={n.id} size={28} mood="calm" />
+                              <div className="min-w-0 flex-1">
+                                <div className="text-xs font-semibold text-slate-100 truncate">
+                                  {n.name}
+                                </div>
+                                <div className="text-[10px] text-slate-400 font-mono tabular-nums">
+                                  {isTaken ? '操作中' : `${n.provinces}領 · 兵${n.troops}`}
+                                </div>
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="px-5 py-3 border-t border-white/10 flex items-center justify-between gap-2 bg-[#0d1827]">
+                    {onlineSession ? (
+                      <button
+                        type="button"
+                        onClick={() => void handleLeaveOnlineMatch()}
+                        className="px-4 py-1.5 rounded-lg text-xs text-slate-300 hover:text-white hover:bg-slate-800 transition-colors"
+                      >
+                        退出してタイトルへ
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setShowRespawnPicker(false)}
+                        className="px-4 py-1.5 rounded-lg text-xs text-slate-300 hover:text-white hover:bg-slate-800 transition-colors"
+                      >
+                        戻る
+                      </button>
+                    )}
+                    <span className="text-[10px] text-slate-500">
+                      {onlineSession ? '対戦は全166領制圧まで続きます' : '選んだ国で続きからプレイ'}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
+
           {/* ONLINE MATCH FINISHED OVERLAY (for guests when host declares match end) */}
           {onlineSession && onlineRoom?.status === 'finished' && hud && hud.state !== 'VICTORY' && hud.state !== 'DEFEAT' ? (
             <div className="absolute inset-0 z-30 flex items-center justify-center bg-[#091220]/80 backdrop-blur-sm p-4">
@@ -1435,7 +1673,11 @@ export default function App() {
             onToggleAutoPlay={() => setStudyAutoPlay((prev) => !prev)}
             onExit={handleExitStudy}
           />
-        ) : hud && hud.state !== 'TITLE_MENU' && hud.state !== 'PAUSED' ? (
+        ) : hud &&
+          hud.state !== 'TITLE_MENU' &&
+          hud.state !== 'PAUSED' &&
+          !showRespawnPicker &&
+          !(onlineSession && hud.playerProvinces === 0) ? (
           <CommandPanel
             hud={hud}
             activeTab={activeTab}
