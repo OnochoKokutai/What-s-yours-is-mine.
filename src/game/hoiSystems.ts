@@ -198,7 +198,7 @@ export const FOCUS_DEFS: FocusDef[] = [
     id: 'nav_2',
     branch: 'navyAir',
     tier: 2,
-    name: '大和・零戦量産',
+    name: '主力機・艦艇量産',
     shortDesc: '研究+15% · 攻+6% · 資金+120',
     durationSec: 22,
     ppCost: 30,

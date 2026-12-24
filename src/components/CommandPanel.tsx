@@ -36,6 +36,7 @@ import {
   getWarSupportAttackMult,
   getWarSupportRegenMult,
 } from '../game/hoiSystems';
+import { getNationFocusName, getNationUnitFlavor } from '../game/nationFlavor';
 import {
   CONSCRIPTION_LAWS,
   DECISIONS,
@@ -49,10 +50,13 @@ import {
 import type { CommandTab, DiplomaticStatus, HudSnapshot } from '../game/types';
 import {
   BOMBER_SORTIE_SPECS,
+  PRODUCTION_SPECS,
   RESEARCH_UNIT_IDS,
   TIER_ROMAN,
   UNIT_RESEARCH_DEFS,
   createEmptyResearch,
+  createEmptyStock,
+  getUnitCounterLabel,
   getUnitDisplayName,
   getUnitStats,
   type ResearchTier,
@@ -103,11 +107,15 @@ export function CommandPanel({ hud, activeTab, onChangeTab, engineRef }: Command
   const hasAllies = hud.activeNations.some((n) => n.status === 'alliance' && !n.eliminated);
   const tierMeta = ownerTrait ? POWER_TIER_LABEL[ownerTrait.tier] : null;
   const provResearch = prov?.research ?? createEmptyResearch();
+  const provStock = prov?.stock ?? createEmptyStock();
   const activeRes = prov?.activeResearch ?? null;
+  const activeProd = prov?.activeProduction ?? null;
   const transportShipOpt = hud.unitLaunchOptions.transportShip;
   const transportPlaneOpt = hud.unitLaunchOptions.transportPlane;
+  const shipReady = Boolean(transportShipOpt?.inRange && transportShipOpt.stock >= 1);
+  const planeReady = Boolean(transportPlaneOpt?.inRange && transportPlaneOpt.stock >= 1);
   const bestAllyTransportOpt =
-    transportPlaneOpt?.inRange && transportShipOpt?.inRange
+    planeReady && shipReady && transportPlaneOpt && transportShipOpt
       ? hud.selectedUnitType === 'transportPlane'
         ? { unit: 'transportPlane' as const, opt: transportPlaneOpt }
         : hud.selectedUnitType === 'transportShip'
@@ -116,9 +124,9 @@ export function CommandPanel({ hud, activeTab, onChangeTab, engineRef }: Command
           UNIT_RESEARCH_DEFS.transportPlane.tiers[transportPlaneOpt.tier].maxTroops
         ? { unit: 'transportShip' as const, opt: transportShipOpt }
         : { unit: 'transportPlane' as const, opt: transportPlaneOpt }
-      : transportPlaneOpt?.inRange
+      : planeReady && transportPlaneOpt
       ? { unit: 'transportPlane' as const, opt: transportPlaneOpt }
-      : transportShipOpt?.inRange
+      : shipReady && transportShipOpt
       ? { unit: 'transportShip' as const, opt: transportShipOpt }
       : null;
   const selectedUnitOpt =
@@ -129,6 +137,12 @@ export function CommandPanel({ hud, activeTab, onChangeTab, engineRef }: Command
       : null;
   const bomberOpt = hud.unitLaunchOptions.bomber;
   const bomberSpec = bomberOpt ? BOMBER_SORTIE_SPECS[bomberOpt.tier] : null;
+  const pId = hud.playerNationId;
+  const pfBattleship = getNationUnitFlavor(pId, 'battleship');
+  const pfTransportShip = getNationUnitFlavor(pId, 'transportShip');
+  const pfFighter = getNationUnitFlavor(pId, 'fighter');
+  const pfTransportPlane = getNationUnitFlavor(pId, 'transportPlane');
+  const pfBomber = getNationUnitFlavor(pId, 'bomber');
 
   return (
     <aside className="w-full lg:w-[336px] shrink-0 bg-[#121e2e] border-t lg:border-t-0 lg:border-l border-white/10 flex flex-col min-h-0 max-h-[44vh] lg:max-h-full overflow-hidden">
@@ -357,7 +371,7 @@ export function CommandPanel({ hud, activeTab, onChangeTab, engineRef }: Command
                 />
                 <ActionRow
                   title={prov.isCapital ? '現在の首都です' : '首都に指定 (遷都)'}
-                  desc="首都は税収・増兵+18%、防衛+12%のボーナス"
+                  desc="首都は税収・増兵+18%、防衛+24%のボーナス"
                   costText={prov.isCapital ? '首都' : `資金 ${COSTS.moveCapital}`}
                   disabled={prov.isCapital || gold < COSTS.moveCapital}
                   icon={<Crown className="w-3.5 h-3.5 text-amber-400" />}
@@ -526,7 +540,12 @@ export function CommandPanel({ hud, activeTab, onChangeTab, engineRef }: Command
                   <div className="p-2 rounded-lg bg-amber-500/12 border border-amber-400/40 space-y-1">
                     <div className="flex items-center justify-between text-[11px]">
                       <span className="font-semibold text-amber-200 truncate">
-                        進行中: {FOCUS_MAP[hud.playerActiveFocus.focusId].name}
+                        進行中:{' '}
+                        {getNationFocusName(
+                          pId,
+                          hud.playerActiveFocus.focusId,
+                          FOCUS_MAP[hud.playerActiveFocus.focusId].name
+                        )}
                       </span>
                       <span className="font-mono tabular-nums text-amber-300 shrink-0 ml-2">
                         あと {Math.ceil(hud.playerActiveFocus.remaining)}秒
@@ -576,6 +595,7 @@ export function CommandPanel({ hud, activeTab, onChangeTab, engineRef }: Command
                             !hud.playerActiveFocus &&
                             reqMet &&
                             pp >= f.ppCost;
+                          const fName = getNationFocusName(pId, f.id, f.name);
                           return (
                             <div key={f.id} className="flex flex-col items-center">
                               {idx > 0 ? (
@@ -589,7 +609,7 @@ export function CommandPanel({ hud, activeTab, onChangeTab, engineRef }: Command
                                 type="button"
                                 disabled={!canStart}
                                 onClick={() => engineRef.current?.startNationalFocus(f.id)}
-                                title={`${f.name}（${f.shortDesc} / ${f.ppCost}PP・${f.durationSec}秒）`}
+                                title={`${fName}（${f.shortDesc} / ${f.ppCost}PP・${f.durationSec}秒）`}
                                 className={`w-full px-1 py-1.5 rounded border text-center transition-colors ${
                                   completed
                                     ? `${branch.bgActiveClass} ${branch.borderClass} text-slate-100`
@@ -601,7 +621,7 @@ export function CommandPanel({ hud, activeTab, onChangeTab, engineRef }: Command
                                 }`}
                               >
                                 <div className="text-[9px] font-semibold leading-tight truncate">
-                                  {f.name}
+                                  {fName}
                                 </div>
                                 <div className="text-[8px] font-mono mt-0.5 leading-none opacity-85">
                                   {completed
@@ -882,7 +902,7 @@ export function CommandPanel({ hud, activeTab, onChangeTab, engineRef }: Command
                 ))}
               </div>
               <p className="text-[11px] text-slate-400 mt-1.5">
-                自国ボールからドラッグ出撃可。同盟国への援軍には戦時標準船・零式輸送機の研究が必要です。
+                自国ボールからドラッグ出撃可。同盟国への援軍には{pfTransportShip.name}・{pfTransportPlane.name}の研究が必要です。
               </p>
             </div>
 
@@ -902,25 +922,36 @@ export function CommandPanel({ hud, activeTab, onChangeTab, engineRef }: Command
                 {(['infantry', 'battleship', 'fighter', 'transportShip', 'transportPlane'] as UnitType[]).map((uId) => {
                   const isActive = hud.selectedUnitType === uId;
                   const opt = uId !== 'infantry' ? hud.unitLaunchOptions[uId] : null;
-                  const unlocked = uId === 'infantry' || Boolean(opt);
+                  const unlocked = uId === 'infantry' || Boolean(opt && opt.totalStock >= 1);
                   const label =
                     uId === 'infantry'
                       ? '歩兵'
                       : uId === 'battleship'
-                      ? '大和'
+                      ? pfBattleship.shortName
                       : uId === 'transportShip'
-                      ? '標準船'
+                      ? pfTransportShip.shortName
                       : uId === 'fighter'
-                      ? '零戦'
-                      : '零式輸';
+                      ? pfFighter.shortName
+                      : pfTransportPlane.shortName;
                   const tierText =
-                    uId === 'infantry' ? '常備' : opt ? TIER_ROMAN[opt.tier] : '未';
+                    uId === 'infantry'
+                      ? '常備'
+                      : opt
+                      ? `${TIER_ROMAN[opt.tier]}·${opt.totalStock}`
+                      : '未';
                   return (
                     <button
                       key={uId}
                       type="button"
                       disabled={!unlocked}
                       onClick={() => engineRef.current?.setSelectedUnitType(uId)}
+                      title={
+                        uId === 'infantry'
+                          ? '常備歩兵'
+                          : opt
+                          ? `${label} ${TIER_ROMAN[opt.tier]}（保有 ${opt.totalStock}${getUnitCounterLabel(uId)}）`
+                          : '研究・生産が必要'
+                      }
                       className={`py-1.5 px-1 rounded-md border text-center transition-colors disabled:opacity-35 ${
                         isActive
                           ? 'bg-sky-500/25 border-sky-400 text-sky-100'
@@ -930,7 +961,7 @@ export function CommandPanel({ hud, activeTab, onChangeTab, engineRef }: Command
                       <div className="text-[10px] font-medium leading-tight truncate">{label}</div>
                       <div
                         className={`text-[9px] font-mono mt-0.5 ${
-                          opt ? 'text-amber-300' : 'text-slate-500'
+                          opt && opt.totalStock >= 1 ? 'text-amber-300' : 'text-slate-500'
                         }`}
                       >
                         {tierText}
@@ -943,7 +974,8 @@ export function CommandPanel({ hud, activeTab, onChangeTab, engineRef }: Command
                 <div className="text-[10px] text-slate-300 bg-slate-950/50 border border-white/5 rounded-md px-2.5 py-1.5 flex items-center justify-between gap-2">
                   <span className="truncate">
                     拠点: <strong className="text-sky-200">{selectedUnitOpt.provinceName}</strong> (
-                    {TIER_ROMAN[selectedUnitOpt.tier]})
+                    {TIER_ROMAN[selectedUnitOpt.tier]} · 保有{selectedUnitOpt.stock}
+                    {getUnitCounterLabel(hud.selectedUnitType)})
                   </span>
                   <span className="font-mono text-amber-300 shrink-0">
                     上限{selectedUnitStats.maxTroops} · {selectedUnitStats.attackMult.toFixed(2)}倍
@@ -991,14 +1023,15 @@ export function CommandPanel({ hud, activeTab, onChangeTab, engineRef }: Command
                         {bestAllyTransportOpt
                           ? `${provDef?.name}へ${getUnitDisplayName(
                               bestAllyTransportOpt.unit,
-                              bestAllyTransportOpt.opt.tier
+                              bestAllyTransportOpt.opt.tier,
+                              pId
                             )}で援軍`
-                          : '戦時標準船Ⅰ/零式輸送機Ⅰの研究が必要'}
+                          : `${pfTransportShip.shortName}/${pfTransportPlane.shortName}の生産が必要`}
                       </span>
                     </button>
                     {bestAllyTransportOpt ? (
                       <div className="text-[10px] text-emerald-300/90 flex items-center justify-between px-1">
-                        <span>派遣元: {bestAllyTransportOpt.opt.provinceName}</span>
+                        <span>派遣元: {bestAllyTransportOpt.opt.provinceName}（保有{bestAllyTransportOpt.opt.stock}）</span>
                         <span className="font-mono">
                           最大{UNIT_RESEARCH_DEFS[bestAllyTransportOpt.unit].tiers[bestAllyTransportOpt.opt.tier].maxTroops}兵
                         </span>
@@ -1009,7 +1042,7 @@ export function CommandPanel({ hud, activeTab, onChangeTab, engineRef }: Command
                         onClick={() => onChangeTab('research')}
                         className="w-full text-[10px] text-sky-300 hover:text-sky-200 underline underline-offset-2 py-0.5"
                       >
-                        研究タブで戦時標準船・零式輸送機を研究する
+                        研究タブで{pfTransportShip.name}・{pfTransportPlane.name}を研究・生産する
                       </button>
                     )}
                   </div>
@@ -1019,15 +1052,20 @@ export function CommandPanel({ hud, activeTab, onChangeTab, engineRef }: Command
                     onClick={() => engineRef.current?.launchAttackAtSelected()}
                     disabled={
                       rel?.status === 'nap' ||
-                      (hud.selectedUnitType !== 'infantry' && (!selectedUnitOpt || !selectedUnitOpt.inRange))
+                      (hud.selectedUnitType !== 'infantry' &&
+                        (!selectedUnitOpt || !selectedUnitOpt.inRange || selectedUnitOpt.stock < 1))
                     }
                     className="w-full py-2.5 px-4 rounded-lg bg-[#C83E2B] hover:bg-[#b53523] disabled:opacity-40 text-white text-xs font-semibold flex items-center justify-center gap-2 transition-colors"
                   >
                     <Swords className="w-4 h-4 shrink-0" />
                     <span className="truncate">
                       {hud.selectedUnitType !== 'infantry' && selectedUnitOpt
-                        ? `${getUnitDisplayName(hud.selectedUnitType, selectedUnitOpt.tier)}で${provDef?.name}へ出撃${
-                            selectedUnitOpt.inRange ? '' : '（射程外）'
+                        ? `${getUnitDisplayName(hud.selectedUnitType, selectedUnitOpt.tier, pId)}で${provDef?.name}へ出撃${
+                            selectedUnitOpt.stock < 1
+                              ? '（要生産）'
+                              : selectedUnitOpt.inRange
+                              ? ''
+                              : '（射程外）'
                           }`
                         : `${provDef?.name}へ最寄り領から出撃`}
                     </span>
@@ -1037,8 +1075,8 @@ export function CommandPanel({ hud, activeTab, onChangeTab, engineRef }: Command
                   title={hud.isSelectedAdjacentToPlayer ? '先制砲撃支援（隣接国）' : '先制砲撃支援（隣接国限定）'}
                   desc={
                     hud.isSelectedAdjacentToPlayer
-                      ? `着弾時に約${10 + hud.playerTech.attackLv * 2}の損害と士気低下`
-                      : '隣国のみ砲撃可。遠方は下の「彗星六五型」で爆撃できます'
+                      ? `着弾時に約${6 + Math.round(hud.playerTech.attackLv * 1.2)}の損害と士気低下`
+                      : `隣国のみ砲撃可。遠方は下の「${pfBomber.name}」で爆撃できます`
                   }
                   costText={hud.isSelectedAdjacentToPlayer ? `資金 ${COSTS.artillery}` : '射程外'}
                   disabled={
@@ -1050,9 +1088,9 @@ export function CommandPanel({ hud, activeTab, onChangeTab, engineRef }: Command
                   icon={<Crosshair className="w-3.5 h-3.5 text-orange-400" />}
                   onClick={() => engineRef.current?.fireArtillery()}
                 />
-                {bomberOpt && bomberSpec ? (
+                {bomberOpt && bomberSpec && bomberOpt.stock >= 1 ? (
                   <ActionRow
-                    title={`彗星六五型 ${TIER_ROMAN[bomberOpt.tier]} 急降下爆撃`}
+                    title={`${pfBomber.name} ${TIER_ROMAN[bomberOpt.tier]} 急降下爆撃 (保有${bomberOpt.totalStock}機)`}
                     desc={`${bomberOpt.provinceName}発進 · 約${bomberSpec.damage + hud.playerTech.attackLv * 2}損害 / 士気-${bomberSpec.moraleDrop}`}
                     costText={`資金 ${bomberSpec.sortieGold}`}
                     disabled={
@@ -1072,10 +1110,14 @@ export function CommandPanel({ hud, activeTab, onChangeTab, engineRef }: Command
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5 text-xs font-medium text-rose-200">
                         <Bomb className="w-3.5 h-3.5 text-rose-400 shrink-0" />
-                        <span className="truncate">彗星六五型（遠距離用）</span>
+                        <span className="truncate">
+                          {bomberOpt ? `${pfBomber.name}（保有0機・要生産）` : `${pfBomber.name}（遠距離用）`}
+                        </span>
                       </div>
                       <div className="text-[10px] text-slate-400 mt-0.5 truncate">
-                        研究タブで「彗星六五型Ⅰ」を解放すると世界中へ爆撃可能
+                        {bomberOpt
+                          ? '研究タブで1機ずつ生産すると遠距離爆撃できます'
+                          : `研究タブで「${pfBomber.name}Ⅰ」を研究・生産すると世界中へ爆撃可能`}
                       </div>
                     </div>
                     <span className="text-[10px] text-sky-300 underline shrink-0">研究へ</span>
@@ -1140,12 +1182,12 @@ export function CommandPanel({ hud, activeTab, onChangeTab, engineRef }: Command
               <div className="pb-2 border-b border-white/10">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-semibold text-sky-300 truncate">
-                    {provDef?.name} の個別研究施設
+                    {provDef?.name} の研究・生産施設
                   </span>
-                  <span className="text-[10px] text-slate-400 shrink-0">この領地限定</span>
+                  <span className="text-[10px] text-slate-400 shrink-0">1機/1隻ずつ生産</span>
                 </div>
                 <p className="text-[10px] text-slate-400 mt-1 leading-relaxed">
-                  研究は国全体ではなく<strong className="text-slate-200">選んだこの領地</strong>に解放されます。同盟国への援軍には「戦時標準船Ⅰ」か「零式輸送機Ⅰ」が必要です。
+                  研究は設計図の解放です。出撃させるには各領地で<strong className="text-slate-200">1隻/1機ずつ生産</strong>してください。同盟援軍にも「{pfTransportShip.name}」か「{pfTransportPlane.name}」の保有が必要です。
                 </p>
               </div>
 
@@ -1153,7 +1195,7 @@ export function CommandPanel({ hud, activeTab, onChangeTab, engineRef }: Command
                 <div className="p-2.5 rounded-lg bg-sky-500/12 border border-sky-400/40 space-y-1.5">
                   <div className="flex items-center justify-between text-xs">
                     <span className="font-semibold text-sky-200">
-                      研究進行中：{UNIT_RESEARCH_DEFS[activeRes.unit].name}{' '}
+                      研究進行中：{getNationUnitFlavor(pId, activeRes.unit).name}{' '}
                       {TIER_ROMAN[activeRes.targetTier]}
                     </span>
                     <span className="font-mono tabular-nums text-amber-300 text-[11px]">
@@ -1175,9 +1217,36 @@ export function CommandPanel({ hud, activeTab, onChangeTab, engineRef }: Command
                 </div>
               ) : null}
 
+              {activeProd ? (
+                <div className="p-2.5 rounded-lg bg-amber-500/12 border border-amber-400/40 space-y-1.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-amber-200">
+                      生産進行中：{getNationUnitFlavor(pId, activeProd.unit).name}{' '}
+                      {TIER_ROMAN[activeProd.tier]}（1{getUnitCounterLabel(activeProd.unit)}）
+                    </span>
+                    <span className="font-mono tabular-nums text-amber-300 text-[11px]">
+                      あと {Math.ceil(activeProd.remaining)}秒
+                    </span>
+                  </div>
+                  <div className="h-2 rounded-full bg-slate-900 overflow-hidden">
+                    <div
+                      className="h-full transition-all"
+                      style={{
+                        width: `${Math.max(
+                          4,
+                          Math.min(100, (1 - activeProd.remaining / Math.max(1, activeProd.duration)) * 100)
+                        )}%`,
+                        backgroundColor: UNIT_RESEARCH_DEFS[activeProd.unit].accent,
+                      }}
+                    />
+                  </div>
+                </div>
+              ) : null}
+
               <div className="space-y-2.5">
                 {RESEARCH_UNIT_IDS.map((uId: ResearchUnitType) => {
                   const def = UNIT_RESEARCH_DEFS[uId];
+                  const uFlavor = getNationUnitFlavor(pId, uId);
                   const curTier = provResearch[uId] as ResearchTier;
                   const nextTier = curTier < 3 ? ((curTier + 1) as 1 | 2 | 3) : null;
                   const nextSpec = nextTier ? def.tiers[nextTier] : null;
@@ -1202,7 +1271,7 @@ export function CommandPanel({ hud, activeTab, onChangeTab, engineRef }: Command
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5">
                             <Icon className="w-3.5 h-3.5 shrink-0" style={{ color: def.accent }} />
-                            <span className="text-xs font-semibold text-slate-100">{def.name}</span>
+                            <span className="text-xs font-semibold text-slate-100">{uFlavor.name}</span>
                             <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">
                               {def.category === 'combat'
                                 ? '戦闘'
@@ -1213,7 +1282,7 @@ export function CommandPanel({ hud, activeTab, onChangeTab, engineRef }: Command
                             </span>
                           </div>
                           <p className="text-[10px] text-slate-400 mt-0.5 leading-snug">
-                            {def.desc}
+                            {uFlavor.desc}
                           </p>
                         </div>
                         <span
@@ -1275,25 +1344,51 @@ export function CommandPanel({ hud, activeTab, onChangeTab, engineRef }: Command
                         })}
                       </div>
 
-                      <div className="flex items-center justify-between gap-2 pt-0.5">
-                        <span className="text-[10px] text-slate-400 truncate">
-                          射程：{def.rangeLabel}
-                        </span>
-                        {nextTier && nextSpec ? (
-                          <button
-                            type="button"
-                            disabled={disabled}
-                            onClick={() => engineRef.current?.startProvinceResearch(uId, prov.id)}
-                            className="px-2.5 py-1.5 rounded-md bg-sky-500 hover:bg-sky-400 disabled:opacity-40 text-slate-950 text-[10px] font-semibold whitespace-nowrap transition-colors shrink-0"
-                          >
-                            {TIER_ROMAN[nextTier]}研究 (金{nextSpec.goldCost}・食{nextSpec.foodCost}・
-                            {nextSpec.durationSec}秒)
-                          </button>
-                        ) : (
-                          <span className="text-[10px] font-semibold text-emerald-300 shrink-0">
-                            最大完了
+                      <div className="space-y-1.5 pt-0.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10px] text-slate-400 truncate">
+                            射程：{def.rangeLabel}
                           </span>
-                        )}
+                          <span className="text-[10px] font-mono text-amber-200 shrink-0">
+                            保有 {provStock[uId]}
+                            {getUnitCounterLabel(uId)}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          {nextTier && nextSpec ? (
+                            <button
+                              type="button"
+                              disabled={disabled}
+                              onClick={() => engineRef.current?.startProvinceResearch(uId, prov.id)}
+                              className="flex-1 px-2 py-1.5 rounded-md bg-sky-500 hover:bg-sky-400 disabled:opacity-40 text-slate-950 text-[10px] font-semibold whitespace-nowrap transition-colors"
+                            >
+                              {TIER_ROMAN[nextTier]}研究 金{nextSpec.goldCost}·食{nextSpec.foodCost}
+                            </button>
+                          ) : (
+                            <span className="flex-1 text-center py-1 rounded bg-emerald-500/10 border border-emerald-400/25 text-[10px] font-semibold text-emerald-300">
+                              研究完了
+                            </span>
+                          )}
+                          {curTier >= 1 ? (
+                            (() => {
+                              const pSpec = PRODUCTION_SPECS[uId][curTier as 1 | 2 | 3];
+                              const canBuild =
+                                !activeProd && gold >= pSpec.goldCost && food >= pSpec.foodCost;
+                              const cnt = getUnitCounterLabel(uId);
+                              return (
+                                <button
+                                  type="button"
+                                  disabled={!canBuild}
+                                  onClick={() => engineRef.current?.startProvinceProduction(uId, prov.id)}
+                                  title={`${uFlavor.name} ${TIER_ROMAN[curTier]} を1${cnt}生産（資金${pSpec.goldCost}・食料${pSpec.foodCost}・${pSpec.durationSec}秒）`}
+                                  className="px-2 py-1.5 rounded-md bg-amber-400 hover:bg-amber-300 disabled:opacity-40 text-slate-950 text-[10px] font-semibold whitespace-nowrap transition-colors shrink-0"
+                                >
+                                  1{cnt}生産 金{pSpec.goldCost}·食{pSpec.foodCost}
+                                </button>
+                              );
+                            })()
+                          ) : null}
+                        </div>
                       </div>
                     </div>
                   );
@@ -1302,7 +1397,7 @@ export function CommandPanel({ hud, activeTab, onChangeTab, engineRef }: Command
 
               {hud.researchedProvinces.length > 0 ? (
                 <div className="pt-2 border-t border-white/10 space-y-1.5">
-                  <div className="text-[11px] text-slate-400">研究済み・進行中の自国領</div>
+                  <div className="text-[11px] text-slate-400">研究・生産済みの自国領</div>
                   <div className="space-y-1">
                     {hud.researchedProvinces.slice(0, 12).map((rp) => (
                       <button
@@ -1318,10 +1413,13 @@ export function CommandPanel({ hud, activeTab, onChangeTab, engineRef }: Command
                         <span className="font-medium truncate">{rp.name}</span>
                         <span className="font-mono text-amber-300 shrink-0 text-[9px] text-right">
                           {RESEARCH_UNIT_IDS.filter((id) => rp.research[id] > 0)
-                            .map((id) => `${UNIT_RESEARCH_DEFS[id].shortName}${TIER_ROMAN[rp.research[id]]}`)
+                            .map((id) => `${getNationUnitFlavor(pId, id).shortName}${TIER_ROMAN[rp.research[id]]}×${rp.stock[id]}`)
                             .join(' ')}
                           {rp.activeResearch
-                            ? ` (${UNIT_RESEARCH_DEFS[rp.activeResearch.unit].shortName}中)`
+                            ? ` (研:${getNationUnitFlavor(pId, rp.activeResearch.unit).shortName})`
+                            : ''}
+                          {rp.activeProduction
+                            ? ` (生:${getNationUnitFlavor(pId, rp.activeProduction.unit).shortName})`
                             : ''}
                         </span>
                       </button>
@@ -1332,7 +1430,7 @@ export function CommandPanel({ hud, activeTab, onChangeTab, engineRef }: Command
             </div>
           ) : (
             <EmptyProvinceNotice
-              message="研究を行いたい自分の領地をクリックすると、その領地専用の戦艦 大和・戦時標準船・零戦・零式輸送機・彗星六五型をⅠ〜Ⅲ段階まで研究できます。"
+              message={`研究を行いたい自分の領地をクリックすると、その領地専用の${pfBattleship.name}・${pfTransportShip.name}・${pfFighter.name}・${pfTransportPlane.name}・${pfBomber.name}をⅠ〜Ⅲ段階まで研究できます。`}
               playerId={hud.playerNationId}
               onJumpHome={() =>
                 engineRef.current?.selectProvinceById(hud.lastOwnedProvinceId ?? hud.playerNationId, true)
@@ -1537,9 +1635,10 @@ export function CommandPanel({ hud, activeTab, onChangeTab, engineRef }: Command
                           bestAllyTransportOpt
                             ? `${bestAllyTransportOpt.opt.provinceName}から${getUnitDisplayName(
                                 bestAllyTransportOpt.unit,
-                                bestAllyTransportOpt.opt.tier
+                                bestAllyTransportOpt.opt.tier,
+                                pId
                               )}で${provDef?.name}へ派遣`
-                            : '戦時標準船Ⅰ または 零式輸送機Ⅰ の研究完了が必要'
+                            : `${pfTransportShip.name}Ⅰ または ${pfTransportPlane.name}Ⅰ の研究完了が必要`
                         }
                         costText={
                           bestAllyTransportOpt

@@ -1,3 +1,4 @@
+import { getNationUnitFlavor } from './nationFlavor';
 import { PROVINCE_MAP } from './worldData';
 
 export type ResearchUnitType =
@@ -24,6 +25,27 @@ export interface ActiveProvinceResearch {
   targetTier: 1 | 2 | 3;
   remaining: number;
   duration: number;
+}
+
+export interface ProvinceStock {
+  battleship: number;
+  transportShip: number;
+  fighter: number;
+  transportPlane: number;
+  bomber: number;
+}
+
+export interface ActiveProvinceProduction {
+  unit: ResearchUnitType;
+  tier: 1 | 2 | 3;
+  remaining: number;
+  duration: number;
+}
+
+export interface ProductionCostSpec {
+  goldCost: number;
+  foodCost: number;
+  durationSec: number;
 }
 
 export interface UnitTierSpec {
@@ -88,10 +110,47 @@ export const UNIT_FROM_CODE: Record<string, UnitType> = {
 };
 
 export const BOMBER_SORTIE_SPECS: Record<1 | 2 | 3, BomberSortieSpec> = {
-  1: { sortieGold: 95, damage: 22, moraleDrop: 12, durationMult: 1.0 },
-  2: { sortieGold: 125, damage: 38, moraleDrop: 18, durationMult: 0.9 },
-  3: { sortieGold: 160, damage: 60, moraleDrop: 26, durationMult: 0.8 },
+  1: { sortieGold: 220, damage: 22, moraleDrop: 12, durationMult: 1.0 },
+  2: { sortieGold: 310, damage: 38, moraleDrop: 18, durationMult: 0.9 },
+  3: { sortieGold: 420, damage: 60, moraleDrop: 26, durationMult: 0.8 },
 };
+
+// Hefty per-unit build costs & build times (1 ship or 1 aircraft per build)
+export const PRODUCTION_SPECS: Record<ResearchUnitType, Record<1 | 2 | 3, ProductionCostSpec>> = {
+  battleship: {
+    1: { goldCost: 260, foodCost: 45, durationSec: 10 },
+    2: { goldCost: 420, foodCost: 70, durationSec: 13 },
+    3: { goldCost: 650, foodCost: 105, durationSec: 16 },
+  },
+  transportShip: {
+    1: { goldCost: 160, foodCost: 30, durationSec: 7 },
+    2: { goldCost: 270, foodCost: 50, durationSec: 9 },
+    3: { goldCost: 410, foodCost: 75, durationSec: 12 },
+  },
+  fighter: {
+    1: { goldCost: 240, foodCost: 35, durationSec: 8 },
+    2: { goldCost: 390, foodCost: 60, durationSec: 11 },
+    3: { goldCost: 580, foodCost: 90, durationSec: 14 },
+  },
+  transportPlane: {
+    1: { goldCost: 190, foodCost: 30, durationSec: 7 },
+    2: { goldCost: 310, foodCost: 50, durationSec: 9 },
+    3: { goldCost: 460, foodCost: 75, durationSec: 12 },
+  },
+  bomber: {
+    1: { goldCost: 280, foodCost: 40, durationSec: 9 },
+    2: { goldCost: 440, foodCost: 65, durationSec: 12 },
+    3: { goldCost: 660, foodCost: 100, durationSec: 15 },
+  },
+};
+
+export function isNavalUnit(unit: UnitType): boolean {
+  return unit === 'battleship' || unit === 'transportShip';
+}
+
+export function getUnitCounterLabel(unit: ResearchUnitType): string {
+  return isNavalUnit(unit) ? '隻' : '機';
+}
 
 export const UNIT_RESEARCH_DEFS: Record<ResearchUnitType, ResearchUnitDef> = {
   battleship: {
@@ -186,6 +245,78 @@ export function createEmptyResearch(): ProvinceResearch {
   };
 }
 
+export function createEmptyStock(): ProvinceStock {
+  return {
+    battleship: 0,
+    transportShip: 0,
+    fighter: 0,
+    transportPlane: 0,
+    bomber: 0,
+  };
+}
+
+export function normalizeStock(raw: Partial<ProvinceStock> | undefined | null): ProvinceStock {
+  const clamp = (v: unknown): number => Math.max(0, Math.min(99, Math.floor(Number(v) || 0)));
+  return {
+    battleship: clamp(raw?.battleship),
+    transportShip: clamp(raw?.transportShip),
+    fighter: clamp(raw?.fighter),
+    transportPlane: clamp(raw?.transportPlane),
+    bomber: clamp(raw?.bomber),
+  };
+}
+
+export function packStock(s: ProvinceStock | undefined): string {
+  if (!s) return '';
+  const vals = [
+    Math.max(0, Math.min(99, Math.floor(s.battleship || 0))),
+    Math.max(0, Math.min(99, Math.floor(s.transportShip || 0))),
+    Math.max(0, Math.min(99, Math.floor(s.fighter || 0))),
+    Math.max(0, Math.min(99, Math.floor(s.transportPlane || 0))),
+    Math.max(0, Math.min(99, Math.floor(s.bomber || 0))),
+  ];
+  if (vals.every((v) => v === 0)) return '';
+  return vals.join(',');
+}
+
+export function unpackStock(raw: unknown): ProvinceStock {
+  if (typeof raw !== 'string' || !raw) return createEmptyStock();
+  const parts = raw.split(',');
+  const num = (i: number) => Math.max(0, Math.min(99, Math.floor(Number(parts[i]) || 0)));
+  return {
+    battleship: num(0),
+    transportShip: num(1),
+    fighter: num(2),
+    transportPlane: num(3),
+    bomber: num(4),
+  };
+}
+
+export function packActiveProduction(p: ActiveProvinceProduction | null | undefined): string {
+  if (!p) return '';
+  const code = UNIT_SHORT_CODE[p.unit];
+  if (!code) return '';
+  return `${code}${p.tier}:${Math.max(0, Math.round(p.remaining * 10) / 10)}:${Math.round(p.duration)}`;
+}
+
+export function unpackActiveProduction(raw: unknown): ActiveProvinceProduction | null {
+  if (typeof raw !== 'string' || raw.length < 4) return null;
+  const code = raw[0];
+  const unit = UNIT_FROM_CODE[code];
+  if (!isResearchUnitType(unit)) return null;
+  const rest = raw.slice(1).split(':');
+  const tierNum = Math.floor(Number(rest[0]) || 0);
+  if (tierNum < 1 || tierNum > 3) return null;
+  const remaining = Math.max(0, Number(rest[1]) || 0);
+  const duration = Math.max(1, Number(rest[2]) || PRODUCTION_SPECS[unit][tierNum as 1 | 2 | 3].durationSec);
+  return {
+    unit,
+    tier: tierNum as 1 | 2 | 3,
+    remaining,
+    duration,
+  };
+}
+
 export function normalizeResearch(raw: Partial<ProvinceResearch> | undefined | null): ProvinceResearch {
   const clamp = (v: unknown): ResearchTier => {
     const n = Math.floor(Number(v) || 0);
@@ -225,10 +356,15 @@ export function isTransportUnit(unit: UnitType): boolean {
   return unit === 'transportShip' || unit === 'transportPlane';
 }
 
-export function getUnitDisplayName(unit: UnitType, tier: ResearchTier = 0): string {
+export function getUnitDisplayName(
+  unit: UnitType,
+  tier: ResearchTier = 0,
+  nationId?: string | null
+): string {
   if (unit === 'infantry') return '歩兵';
   const def = UNIT_RESEARCH_DEFS[unit];
-  return tier > 0 ? `${def.shortName} ${TIER_ROMAN[tier]}` : def.shortName;
+  const short = nationId ? getNationUnitFlavor(nationId, unit).shortName : def.shortName;
+  return tier > 0 ? `${short} ${TIER_ROMAN[tier]}` : short;
 }
 
 export function getUnitStats(
@@ -312,14 +448,17 @@ export function pickBestTransportForRoute(
   research: ProvinceResearch | undefined,
   fromId: string,
   toId: string,
-  preferred?: UnitType
+  preferred?: UnitType,
+  stock?: ProvinceStock | null
 ): { unit: 'transportShip' | 'transportPlane'; tier: 1 | 2 | 3 } | null {
   if (!research) return null;
+  const hasStock = (u: 'transportShip' | 'transportPlane') =>
+    stock === undefined || stock === null ? true : (stock[u] ?? 0) >= 1;
   if (
     preferred === 'transportShip' ||
     preferred === 'transportPlane'
   ) {
-    if (research[preferred] >= 1 && isUnitInRange(preferred, fromId, toId)) {
+    if (research[preferred] >= 1 && hasStock(preferred) && isUnitInRange(preferred, fromId, toId)) {
       return {
         unit: preferred,
         tier: research[preferred] as 1 | 2 | 3,
@@ -327,7 +466,7 @@ export function pickBestTransportForRoute(
     }
   }
   const candidates: Array<{ unit: 'transportShip' | 'transportPlane'; tier: 1 | 2 | 3; cap: number }> = [];
-  if (research.transportShip >= 1 && isUnitInRange('transportShip', fromId, toId)) {
+  if (research.transportShip >= 1 && hasStock('transportShip') && isUnitInRange('transportShip', fromId, toId)) {
     const t = research.transportShip as 1 | 2 | 3;
     candidates.push({
       unit: 'transportShip',
@@ -335,7 +474,7 @@ export function pickBestTransportForRoute(
       cap: UNIT_RESEARCH_DEFS.transportShip.tiers[t].maxTroops,
     });
   }
-  if (research.transportPlane >= 1 && isUnitInRange('transportPlane', fromId, toId)) {
+  if (research.transportPlane >= 1 && hasStock('transportPlane') && isUnitInRange('transportPlane', fromId, toId)) {
     const t = research.transportPlane as 1 | 2 | 3;
     candidates.push({
       unit: 'transportPlane',

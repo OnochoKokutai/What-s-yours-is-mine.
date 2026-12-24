@@ -132,6 +132,8 @@ export interface CompactProvinceSnapshot {
   c: number; // isCapital (1 or 0)
   r?: number; // packed per-province unit research (4x2 bits)
   rp?: string; // active research progress e.g. "b1:6.5:8"
+  sk?: string; // packed unit stock e.g. "1,0,2,0,1"
+  pd?: string; // active production progress e.g. "f2:7.5:11"
 }
 
 export interface CompactSquadSnapshot {

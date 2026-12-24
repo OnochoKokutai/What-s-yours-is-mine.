@@ -102,27 +102,38 @@ import type {
   SpeechBubble,
   TimelapseFrame,
 } from './types';
+import { getNationFocusName, getNationUnitFlavor } from './nationFlavor';
+import { getSeaRoute, sampleSeaRoute } from './seaRouter';
 import {
   BOMBER_SORTIE_SPECS,
+  PRODUCTION_SPECS,
   RESEARCH_UNIT_IDS,
   TIER_ROMAN,
   UNIT_FROM_CODE,
   UNIT_RESEARCH_DEFS,
   UNIT_SHORT_CODE,
   createEmptyResearch,
+  createEmptyStock,
+  getUnitCounterLabel,
   getUnitDisplayName,
   getUnitStats,
   isCombatUnit,
+  isNavalUnit,
   isResearchUnitType,
   isTransportUnit,
   isUnitInRange,
   isUnitType,
   normalizeResearch,
+  normalizeStock,
+  packActiveProduction,
   packActiveResearch,
   packResearch,
+  packStock,
   pickBestTransportForRoute,
+  unpackActiveProduction,
   unpackActiveResearch,
   unpackResearch,
+  unpackStock,
   type ProvinceResearch,
   type ResearchTier,
   type ResearchUnitType,
@@ -256,7 +267,7 @@ export const COSTS = {
   recruit: 50,
   recruitFood: 20,
   fort: (lv: number) => 55 + lv * 48,
-  artillery: 85,
+  artillery: 160,
   nuke: 100000,
   techAttack: (lv: number) => 85 + lv * 65,
   techDefense: (lv: number) => 80 + lv * 60,
@@ -907,6 +918,8 @@ export class WorldWarEngine {
         captureFlash: 0,
         research: createEmptyResearch(),
         activeResearch: null,
+        stock: createEmptyStock(),
+        activeProduction: null,
       };
     }
     this.selectedUnitType = 'infantry';
@@ -1273,6 +1286,22 @@ export class WorldWarEngine {
                   duration: Math.max(1, Number(saved.activeResearch.duration) || 8),
                 }
               : null,
+            stock: normalizeStock(saved.stock),
+            activeProduction:
+              saved.activeProduction && isResearchUnitType(saved.activeProduction.unit)
+                ? {
+                    unit: saved.activeProduction.unit,
+                    tier: Math.max(1, Math.min(3, Math.floor(saved.activeProduction.tier || 1))) as 1 | 2 | 3,
+                    remaining: Math.max(0, Number(saved.activeProduction.remaining) || 0),
+                    duration: Math.max(
+                      1,
+                      Number(saved.activeProduction.duration) ||
+                        PRODUCTION_SPECS[saved.activeProduction.unit][
+                          Math.max(1, Math.min(3, Math.floor(saved.activeProduction.tier || 1))) as 1 | 2 | 3
+                        ].durationSec
+                    ),
+                  }
+                : null,
           }
         : {
             id: p.id,
@@ -1290,6 +1319,8 @@ export class WorldWarEngine {
             captureFlash: 0,
             research: createEmptyResearch(),
             activeResearch: null,
+            stock: createEmptyStock(),
+            activeProduction: null,
           };
     }
 
@@ -1621,6 +1652,8 @@ export class WorldWarEngine {
     for (const [id, p] of Object.entries(this.provinces)) {
       const rPacked = packResearch(p.research);
       const rpPacked = packActiveResearch(p.activeResearch);
+      const skPacked = packStock(p.stock);
+      const pdPacked = packActiveProduction(p.activeProduction);
       provinces[id] = {
         o: p.ownerId,
         t: Math.max(0, Math.round(p.troops)),
@@ -1632,6 +1665,8 @@ export class WorldWarEngine {
         c: p.isCapital ? 1 : 0,
         ...(rPacked > 0 ? { r: rPacked } : {}),
         ...(rpPacked ? { rp: rpPacked } : {}),
+        ...(skPacked ? { sk: skPacked } : {}),
+        ...(pdPacked ? { pd: pdPacked } : {}),
       };
     }
     const nations: Record<string, CompactNationSnapshot> = {};
@@ -1781,6 +1816,16 @@ export class WorldWarEngine {
           p.activeResearch = unpackActiveResearch(cp.rp);
         } else if (!ignoreFrozenResources) {
           p.activeResearch = null;
+        }
+        if (cp.sk !== undefined) {
+          p.stock = unpackStock(cp.sk);
+        } else if (!ignoreFrozenResources) {
+          p.stock = createEmptyStock();
+        }
+        if (cp.pd) {
+          p.activeProduction = unpackActiveProduction(cp.pd);
+        } else if (!ignoreFrozenResources) {
+          p.activeProduction = null;
         }
       }
     }
@@ -2081,6 +2126,13 @@ export class WorldWarEngine {
           const u = action.subType.slice(4);
           if (isResearchUnitType(u) && action.provinceId) {
             this.executeStartResearch(actorId, action.provinceId, u, true);
+          }
+          break;
+        }
+        if (action.subType.startsWith('prd:')) {
+          const u = action.subType.slice(4);
+          if (isResearchUnitType(u) && action.provinceId) {
+            this.executeStartProduction(actorId, action.provinceId, u, true);
           }
           break;
         }
@@ -2912,10 +2964,10 @@ export class WorldWarEngine {
       // Decide candidate unit for drag-to-send
       let dragUnit: UnitType = 'infantry';
       if (isAllyDst) {
-        const picked = pickBestTransportForRoute(srcProv.research, dragSrc, hitId, this.selectedUnitType);
+        const picked = pickBestTransportForRoute(srcProv.research, dragSrc, hitId, this.selectedUnitType, srcProv.stock);
         if (!picked) {
           this.pushNews(
-            `${srcDef.name}から同盟国へ援軍を送るには「戦時標準船Ⅰ」または「零式輸送機Ⅰ」の研究完了が必要です`,
+            `${srcDef.name}から同盟国へ援軍を送るには「${getNationUnitFlavor(srcProv.ownerId, 'transportShip').name}」か「${getNationUnitFlavor(srcProv.ownerId, 'transportPlane').name}」の研究と1隻/1機以上の生産が必要です`,
             'info'
           );
           this.selectedProvinceId = hitId;
@@ -2929,6 +2981,7 @@ export class WorldWarEngine {
         isCombatUnit(this.selectedUnitType) &&
         this.selectedUnitType !== 'infantry' &&
         (srcProv.research?.[this.selectedUnitType] ?? 0) >= 1 &&
+        (srcProv.stock?.[this.selectedUnitType] ?? 0) >= 1 &&
         isUnitInRange(this.selectedUnitType, dragSrc, hitId)
       ) {
         dragUnit = this.selectedUnitType;
@@ -2941,7 +2994,7 @@ export class WorldWarEngine {
           if (isAllyDst) {
             const tier = (srcProv.research?.[dragUnit as ResearchUnitType] ?? 1) as ResearchTier;
             this.pushNews(
-              `${PROVINCE_MAP[hitId].name}（同盟国）へ${getUnitDisplayName(dragUnit, tier)}で援軍を派遣しました`,
+              `${PROVINCE_MAP[hitId].name}（同盟国）へ${getUnitDisplayName(dragUnit, tier, srcProv.ownerId)}で援軍を派遣しました`,
               'peace'
             );
           }
@@ -2988,7 +3041,7 @@ export class WorldWarEngine {
 
     for (const p of ordered) {
       if (requireTransport) {
-        const picked = pickBestTransportForRoute(p.research, p.id, targetId, unit);
+        const picked = pickBestTransportForRoute(p.research, p.id, targetId, unit, p.stock);
         if (picked) {
           return { provinceId: p.id, unit: picked.unit, tier: picked.tier };
         }
@@ -2998,7 +3051,8 @@ export class WorldWarEngine {
         }
       } else {
         const tier = (p.research?.[unit] ?? 0) as ResearchTier;
-        if (tier >= 1 && isUnitInRange(unit, p.id, targetId)) {
+        const stocked = p.stock?.[unit] ?? 0;
+        if (tier >= 1 && stocked >= 1 && isUnitInRange(unit, p.id, targetId)) {
           return { provinceId: p.id, unit, tier };
         }
       }
@@ -3032,7 +3086,7 @@ export class WorldWarEngine {
       const chosen = this.findBestLaunchProvince(this.playerNationId, targetId, unit, true);
       if (!chosen) {
         this.pushNews(
-          `同盟国へ援軍を送るには、射程内の自国領で「戦時標準船Ⅰ」または「零式輸送機Ⅰ」の研究完了が必要です`,
+          `同盟国へ援軍を送るには、射程内の自国領で「${getNationUnitFlavor(this.playerNationId, 'transportShip').name}」か「${getNationUnitFlavor(this.playerNationId, 'transportPlane').name}」を研究・生産（1隻/1機以上保有）してください`,
           'info'
         );
         this.emitHud(true);
@@ -3041,7 +3095,7 @@ export class WorldWarEngine {
       const sent = this.trySendSquad(chosen.provinceId, targetId, this.sendRatio, false, chosen.unit);
       if (sent) {
         this.pushNews(
-          `${PROVINCE_MAP[chosen.provinceId].name}から${targetDef.name}（同盟国）へ${getUnitDisplayName(chosen.unit, chosen.tier)}で援軍を派遣！`,
+          `${PROVINCE_MAP[chosen.provinceId].name}から${targetDef.name}（同盟国）へ${getUnitDisplayName(chosen.unit, chosen.tier, this.playerNationId)}で援軍を派遣！`,
           'peace'
         );
       }
@@ -3053,7 +3107,7 @@ export class WorldWarEngine {
     let chosen = this.findBestLaunchProvince(this.playerNationId, targetId, unit, false);
     if (!chosen && unit !== 'infantry') {
       this.pushNews(
-        `${getUnitDisplayName(unit)}で${targetDef.name}へ出撃できる自国領がありません（研究完了・射程・兵力2以上が必要）`,
+        `${getUnitDisplayName(unit, 0, this.playerNationId)}で${targetDef.name}へ出撃できる自国領がありません（研究完了・1${getUnitCounterLabel(unit as ResearchUnitType)}以上の生産・射程・兵力2以上が必要）`,
         'info'
       );
       this.emitHud(true);
@@ -3068,7 +3122,7 @@ export class WorldWarEngine {
     const sent = this.trySendSquad(chosen.provinceId, targetId, this.sendRatio, false, chosen.unit);
     if (sent && chosen.unit !== 'infantry') {
       this.pushNews(
-        `${PROVINCE_MAP[chosen.provinceId].name}から${getUnitDisplayName(chosen.unit, chosen.tier)}で${targetDef.name}へ出撃！`,
+        `${PROVINCE_MAP[chosen.provinceId].name}から${getUnitDisplayName(chosen.unit, chosen.tier, this.playerNationId)}で${targetDef.name}へ出撃！`,
         'war'
       );
     }
@@ -3106,13 +3160,13 @@ export class WorldWarEngine {
     let unitTier: ResearchTier = 0;
 
     if (isAlly) {
-      // Allied reinforcement strictly requires transportShip or transportPlane researched in src (player)
+      // Allied reinforcement strictly requires transportShip or transportPlane researched AND stocked in src
       if (isPlayer || (isRemote && requestedUnit && isTransportUnit(requestedUnit))) {
-        const picked = pickBestTransportForRoute(src.research, fromId, toId, requestedUnit);
+        const picked = pickBestTransportForRoute(src.research, fromId, toId, requestedUnit, isPlayer ? src.stock : null);
         if (!picked) {
           if (isPlayer && !isRemote) {
             this.pushNews(
-              `${PROVINCE_MAP[fromId].name}では「戦時標準船Ⅰ」または「零式輸送機Ⅰ」の研究が未完了です`,
+              `${PROVINCE_MAP[fromId].name}に「${getNationUnitFlavor(ownerId, 'transportShip').name}」か「${getNationUnitFlavor(ownerId, 'transportPlane').name}」の保有がありません（研究タブで生産）`,
               'info'
             );
           }
@@ -3126,7 +3180,8 @@ export class WorldWarEngine {
       }
     } else if (requestedUnit && requestedUnit !== 'infantry') {
       const tier = (src.research?.[requestedUnit] ?? 0) as ResearchTier;
-      if (tier < 1 || !isUnitInRange(requestedUnit, fromId, toId)) {
+      const stocked = src.stock?.[requestedUnit] ?? 0;
+      if (tier < 1 || (isPlayer && stocked < 1) || !isUnitInRange(requestedUnit, fromId, toId)) {
         return false;
       }
       unitType = requestedUnit;
@@ -3160,10 +3215,19 @@ export class WorldWarEngine {
     const count = Math.max(1, Math.min(desired, stats.maxTroops));
     if (count < 1) return false;
     src.troops -= count;
+    // Consume 1 produced vessel/aircraft when dispatching a researched unit
+    if (unitType !== 'infantry' && isPlayer) {
+      if (!src.stock) src.stock = createEmptyStock();
+      src.stock[unitType] = Math.max(0, (src.stock[unitType] ?? 0) - 1);
+    }
 
     const srcDef = PROVINCE_MAP[fromId];
     const dstDef = PROVINCE_MAP[toId];
-    const dist = Math.hypot(dstDef.x - srcDef.x, dstDef.y - srcDef.y);
+    const isSea = isNavalUnit(unitType);
+    const seaRoute = isSea ? getSeaRoute(fromId, toId) : null;
+    const dist = seaRoute
+      ? seaRoute.totalDist
+      : Math.hypot(dstDef.x - srcDef.x, dstDef.y - srcDef.y);
     const speedTech = this.nations[ownerId].tech.speedLv;
     const ownerTrait = getNationTrait(ownerId);
     const ownerPolMods = this.getNationPoliticsMods(ownerId);
@@ -3183,10 +3247,10 @@ export class WorldWarEngine {
       troops: count,
       progress: 0,
       speed: pxPerSec / Math.max(48, dist),
-      startX: srcDef.x,
-      startY: srcDef.y,
-      endX: dstDef.x,
-      endY: dstDef.y,
+      startX: seaRoute ? seaRoute.points[0][0] : srcDef.x,
+      startY: seaRoute ? seaRoute.points[0][1] : srcDef.y,
+      endX: seaRoute ? seaRoute.points[seaRoute.points.length - 1][0] : dstDef.x,
+      endY: seaRoute ? seaRoute.points[seaRoute.points.length - 1][1] : dstDef.y,
       isReinforce: isFriendly,
       unitType,
       unitTier,
@@ -3237,13 +3301,14 @@ export class WorldWarEngine {
 
     if (emitEffects && actorId === this.playerNationId) {
       const pDef = PROVINCE_MAP[p.id];
+      const uFlavor = getNationUnitFlavor(actorId, unit);
       if (pDef) {
-        this.spawnLabel(pDef.x, pDef.y - 20, `${def.shortName}${TIER_ROMAN[nextTier]} 研究中`, def.accent);
+        this.spawnLabel(pDef.x, pDef.y - 20, `${uFlavor.shortName}${TIER_ROMAN[nextTier]} 研究中`, def.accent);
         this.spawnBurst(pDef.x, pDef.y, def.accent, 6, 'spark');
       }
       this.sound.playCoin();
       this.pushNews(
-        `${PROVINCE_MAP[p.id]?.name ?? p.id}で「${def.name} ${TIER_ROMAN[nextTier]}」の研究を開始（${spec.durationSec}秒）`,
+        `${PROVINCE_MAP[p.id]?.name ?? p.id}で「${uFlavor.name} ${TIER_ROMAN[nextTier]}」の研究を開始（${spec.durationSec}秒）`,
         'info'
       );
     }
@@ -3266,6 +3331,79 @@ export class WorldWarEngine {
     this.emitOnlineAction('tech', {
       provinceId: pid,
       subType: `res:${unit}`,
+    });
+    this.emitHud(true);
+    return true;
+  }
+
+  private executeStartProduction(
+    actorId: string,
+    provinceId: string,
+    unit: ResearchUnitType,
+    emitEffects: boolean
+  ): boolean {
+    const p = this.provinces[provinceId];
+    const n = this.nations[actorId];
+    if (!p || !n || p.ownerId !== actorId) return false;
+    const tier = (p.research?.[unit] ?? 0) as ResearchTier;
+    if (tier < 1) return false;
+    if (p.activeProduction) return false;
+    const spec = PRODUCTION_SPECS[unit][tier as 1 | 2 | 3];
+    if (n.gold < spec.goldCost || n.food < spec.foodCost) return false;
+    if (!p.stock) p.stock = createEmptyStock();
+
+    n.gold -= spec.goldCost;
+    n.food -= spec.foodCost;
+    p.activeProduction = {
+      unit,
+      tier: tier as 1 | 2 | 3,
+      remaining: spec.durationSec,
+      duration: spec.durationSec,
+    };
+
+    if (emitEffects && actorId === this.playerNationId) {
+      const pDef = PROVINCE_MAP[p.id];
+      const uFlavor = getNationUnitFlavor(actorId, unit);
+      const unitDef = UNIT_RESEARCH_DEFS[unit];
+      if (pDef) {
+        this.spawnLabel(
+          pDef.x,
+          pDef.y - 20,
+          `${uFlavor.shortName}${TIER_ROMAN[tier]} 生産開始`,
+          unitDef.accent
+        );
+        this.spawnBurst(pDef.x, pDef.y, unitDef.accent, 6, 'spark');
+      }
+      this.sound.playCoin();
+      this.pushNews(
+        `${pDef?.name ?? p.id}で「${uFlavor.name} ${TIER_ROMAN[tier]}」1${getUnitCounterLabel(unit)}の生産を開始（${spec.durationSec}秒）`,
+        'info'
+      );
+    }
+    return true;
+  }
+
+  public startProvinceProduction(unit: ResearchUnitType, provinceId?: string): boolean {
+    if (this.state !== 'PLAYING') return false;
+    const pid = provinceId ?? this.selectedProvinceId;
+    if (!pid) return false;
+    const p = this.provinces[pid];
+    if (!p || p.ownerId !== this.playerNationId) return false;
+    if ((p.research?.[unit] ?? 0) < 1) {
+      this.pushNews(`先に研究を完了させると生産できます`, 'info');
+      this.emitHud(true);
+      return false;
+    }
+    if (p.activeProduction) {
+      this.pushNews(`${PROVINCE_MAP[pid]?.name ?? pid}では別の生産が進行中です`, 'info');
+      this.emitHud(true);
+      return false;
+    }
+    const ok = this.executeStartProduction(this.playerNationId, pid, unit, true);
+    if (!ok) return false;
+    this.emitOnlineAction('tech', {
+      provinceId: pid,
+      subType: `prd:${unit}`,
     });
     this.emitHud(true);
     return true;
@@ -3363,7 +3501,8 @@ export class WorldWarEngine {
     };
     if (emitEffects && actorId === this.playerNationId) {
       this.sound.playCoin();
-      this.pushNews(`国家方針「${def.name}」に着手しました（${def.durationSec}秒）`, 'info');
+      const fName = getNationFocusName(actorId, focusId, def.name);
+      this.pushNews(`国家方針「${fName}」に着手しました（${def.durationSec}秒）`, 'info');
     }
     return true;
   }
@@ -3774,7 +3913,7 @@ export class WorldWarEngine {
     );
     if (!adjOriginId) {
       this.pushNews(
-        '先制砲撃支援は隣接国のみ撃てます。遠方は「彗星六五型」を研究して空爆してください！',
+        `先制砲撃支援は隣接国のみ撃てます。遠方は「${getNationUnitFlavor(this.playerNationId, 'bomber').name}」を研究して空爆してください！`,
         'info'
       );
       this.emitHud(true);
@@ -3801,7 +3940,7 @@ export class WorldWarEngine {
       targetProvinceId: p.id,
       progress: 0,
       duration: 0.7,
-      damage: 10 + n.tech.attackLv * 2,
+      damage: 6 + Math.round(n.tech.attackLv * 1.2),
       kind: 'artillery',
     };
     this.shells.push(artShell);
@@ -3827,6 +3966,9 @@ export class WorldWarEngine {
     const ownedWithBomber = Object.values(this.provinces)
       .filter((pr) => pr.ownerId === this.playerNationId && (pr.research?.bomber ?? 0) >= 1)
       .sort((a, b) => {
+        const aStock = (a.stock?.bomber ?? 0) >= 1 ? 1 : 0;
+        const bStock = (b.stock?.bomber ?? 0) >= 1 ? 1 : 0;
+        if (aStock !== bStock) return bStock - aStock;
         const aPref = a.id === this.lastOwnedProvinceId ? 1 : 0;
         const bPref = b.id === this.lastOwnedProvinceId ? 1 : 0;
         if (aPref !== bPref) return bPref - aPref;
@@ -3834,8 +3976,17 @@ export class WorldWarEngine {
       });
 
     const launchProv = ownedWithBomber[0];
+    const bomberFlavor = getNationUnitFlavor(this.playerNationId, 'bomber');
     if (!launchProv) {
-      this.pushNews('「研究」タブで「彗星六五型Ⅰ」を研究すると遠距離爆撃できます', 'info');
+      this.pushNews(`「研究」タブで「${bomberFlavor.name}Ⅰ」を研究・生産すると遠距離爆撃できます`, 'info');
+      this.emitHud(true);
+      return;
+    }
+    if ((launchProv.stock?.bomber ?? 0) < 1) {
+      this.pushNews(
+        `「${bomberFlavor.name}」の保有がありません。「研究」タブで1機ずつ生産してください`,
+        'info'
+      );
       this.emitHud(true);
       return;
     }
@@ -3843,7 +3994,7 @@ export class WorldWarEngine {
     const tier = (launchProv.research?.bomber ?? 1) as 1 | 2 | 3;
     const spec = BOMBER_SORTIE_SPECS[tier];
     if (n.gold < spec.sortieGold) {
-      this.pushNews(`彗星六五型 ${TIER_ROMAN[tier]} の出撃には資金 ${spec.sortieGold} が必要です`, 'info');
+      this.pushNews(`${bomberFlavor.name} ${TIER_ROMAN[tier]} の出撃には資金 ${spec.sortieGold} が必要です`, 'info');
       this.emitHud(true);
       return;
     }
@@ -3851,14 +4002,16 @@ export class WorldWarEngine {
     const originDef = PROVINCE_MAP[launchProv.id];
     const targetDef = PROVINCE_MAP[p.id];
     n.gold -= spec.sortieGold;
+    if (!launchProv.stock) launchProv.stock = createEmptyStock();
+    launchProv.stock.bomber = Math.max(0, launchProv.stock.bomber - 1);
     if (rel.status !== 'war') {
       rel.status = 'war';
       rel.opinion = Math.max(-100, rel.opinion - 35);
       this.markMapDirty();
-      this.pushNews(`${NATION_MAP[p.ownerId].name}へ彗星六五型 ${TIER_ROMAN[tier]} で急降下爆撃！交戦開始`, 'war');
+      this.pushNews(`${NATION_MAP[p.ownerId].name}へ${bomberFlavor.name} ${TIER_ROMAN[tier]} で急降下爆撃！交戦開始`, 'war');
       this.sound.playWarHorn();
     } else {
-      this.pushNews(`${originDef.name}から彗星六五型 ${TIER_ROMAN[tier]} が${targetDef.name}へ発進！`, 'war');
+      this.pushNews(`${originDef.name}から${bomberFlavor.name} ${TIER_ROMAN[tier]} が${targetDef.name}へ発進！`, 'war');
     }
 
     const dist = Math.hypot(targetDef.x - originDef.x, targetDef.y - originDef.y);
@@ -4525,7 +4678,8 @@ export class WorldWarEngine {
             if (fDef.warSupportBonus) this.adjustWarSupport(n.id, fDef.warSupportBonus);
             if (n.id === this.playerNationId) {
               this.sound.playAlliance();
-              this.pushNews(`国家方針「${fDef.name}」を達成！（${fDef.shortDesc}）`, 'peace');
+              const fName = getNationFocusName(n.id, done.focusId, fDef.name);
+              this.pushNews(`国家方針「${fName}」を達成！（${fDef.shortDesc}）`, 'peace');
             }
           }
         }
@@ -4634,12 +4788,44 @@ export class WorldWarEngine {
           const pDef = PROVINCE_MAP[p.id];
           if (p.ownerId === this.playerNationId) {
             this.sound.playAlliance();
+            const uFlavor = getNationUnitFlavor(p.ownerId, done.unit);
             if (pDef) {
               this.spawnBurst(pDef.x, pDef.y, def.accent, 12, 'spark');
-              this.spawnLabel(pDef.x, pDef.y - 22, `${def.shortName}${TIER_ROMAN[done.targetTier]} 完成！`, def.accent);
+              this.spawnLabel(pDef.x, pDef.y - 22, `${uFlavor.shortName}${TIER_ROMAN[done.targetTier]} 完成！`, def.accent);
             }
             this.pushNews(
-              `${pDef?.name ?? p.id}：「${def.name} ${TIER_ROMAN[done.targetTier]}」の研究が完了しました！`,
+              `${pDef?.name ?? p.id}：「${uFlavor.name} ${TIER_ROMAN[done.targetTier]}」の研究が完了！同タブで1${getUnitCounterLabel(done.unit)}ずつ生産できます`,
+              'peace'
+            );
+          }
+        }
+      }
+
+      // Tick active per-province 1-by-1 unit production
+      if (p.activeProduction) {
+        p.activeProduction.remaining -= dt * Math.min(1.5, Math.max(0.9, polMods.researchSpeedMult));
+        if (p.activeProduction.remaining <= 0) {
+          const done = p.activeProduction;
+          p.activeProduction = null;
+          if (!p.stock) p.stock = createEmptyStock();
+          p.stock[done.unit] = Math.min(99, (p.stock[done.unit] ?? 0) + 1);
+          const def = UNIT_RESEARCH_DEFS[done.unit];
+          const pDef = PROVINCE_MAP[p.id];
+          if (p.ownerId === this.playerNationId) {
+            this.sound.playAlliance();
+            const uFlavor = getNationUnitFlavor(p.ownerId, done.unit);
+            const cnt = getUnitCounterLabel(done.unit);
+            if (pDef) {
+              this.spawnBurst(pDef.x, pDef.y, def.accent, 10, 'spark');
+              this.spawnLabel(
+                pDef.x,
+                pDef.y - 24,
+                `${uFlavor.shortName}${TIER_ROMAN[done.tier]} +1${cnt}`,
+                def.accent
+              );
+            }
+            this.pushNews(
+              `${pDef?.name ?? p.id}：「${uFlavor.name} ${TIER_ROMAN[done.tier]}」が1${cnt}完成！（保有 ${p.stock[done.unit]}${cnt}）`,
               'peace'
             );
           }
@@ -4886,14 +5072,15 @@ export class WorldWarEngine {
       });
       this.spawnBurst(def.x, def.y, '#FB7185', 10, 'spark');
       this.spawnBurst(def.x, def.y, '#F97316', 12, 'smoke');
-      this.spawnLabel(def.x, def.y - 20, `彗星六五型${TIER_ROMAN[bTier]} -${applied}`, '#FB7185');
+      const bName = getNationUnitFlavor(sh.ownerId, 'bomber').shortName;
+      this.spawnLabel(def.x, def.y - 20, `${bName}${TIER_ROMAN[bTier]} -${applied}`, '#FB7185');
       return;
     }
 
     const applied = Math.max(0, Math.round(Math.min(prov.troops - 1, sh.damage * (1 - prov.fortLv * 0.08))));
     prov.troops = Math.max(1, prov.troops - applied);
     prov.hitFlash = 1;
-    prov.morale = Math.max(20, prov.morale - 10);
+    prov.morale = Math.max(20, prov.morale - 6);
     prov.moodTimer = 2.0;
     prov.lastMood = 'worried';
     if (sh.ownerId === this.playerNationId) this.stats.enemiesDefeated += applied;
@@ -4993,7 +5180,7 @@ export class WorldWarEngine {
       dst.lastMood = 'happy';
       const uName =
         sq.unitType && sq.unitType !== 'infantry'
-          ? getUnitDisplayName(sq.unitType, sq.unitTier ?? 1)
+          ? getUnitDisplayName(sq.unitType, sq.unitTier ?? 1, sq.ownerId)
           : '援軍';
       this.spawnLabel(dstDef.x, dstDef.y - 16, `${uName} +${sq.troops}`, '#15803D');
       return;
@@ -5303,7 +5490,7 @@ export class WorldWarEngine {
     return (
       (1 + ((defNation?.tech.defenseLv ?? 1) - 1) * 0.1) *
       (1 + prov.fortLv * 0.18) *
-      (prov.isCapital ? 1.12 : 1) *
+      (prov.isCapital ? 1.24 : 1) *
       (defTrait.defenseMult ?? 1) *
       defPolMods.defenseMult *
       supplyMult *
@@ -5797,7 +5984,7 @@ export class WorldWarEngine {
           dstProv.ownerId !== srcProv.ownerId &&
           this.getRelation(srcProv.ownerId, dstProv.ownerId).status === 'alliance';
         if (isAlly) {
-          const tPick = pickBestTransportForRoute(srcProv.research, this.dragFromId, hovId, this.selectedUnitType);
+          const tPick = pickBestTransportForRoute(srcProv.research, this.dragFromId, hovId, this.selectedUnitType, srcProv.stock);
           if (tPick) {
             validTarget = PROVINCE_MAP[hovId];
             arrowColor = tPick.unit === 'transportPlane' ? '#A78BFA' : '#34D399';
@@ -5805,6 +5992,7 @@ export class WorldWarEngine {
         } else if (
           this.selectedUnitType !== 'infantry' &&
           (srcProv.research?.[this.selectedUnitType] ?? 0) >= 1 &&
+          (srcProv.stock?.[this.selectedUnitType] ?? 0) >= 1 &&
           isUnitInRange(this.selectedUnitType, this.dragFromId, hovId)
         ) {
           validTarget = PROVINCE_MAP[hovId];
@@ -5813,6 +6001,19 @@ export class WorldWarEngine {
           validTarget = PROVINCE_MAP[hovId];
         }
       }
+      const isSeaDrag =
+        Boolean(validTarget) &&
+        Boolean(hovId) &&
+        Boolean(srcProv) &&
+        isNavalUnit(
+          srcProv &&
+            hovId &&
+            this.provinces[hovId] &&
+            this.provinces[hovId].ownerId !== srcProv.ownerId &&
+            this.getRelation(srcProv.ownerId, this.provinces[hovId].ownerId).status === 'alliance'
+            ? pickBestTransportForRoute(srcProv.research, this.dragFromId, hovId, this.selectedUnitType, srcProv.stock)?.unit ?? 'infantry'
+            : this.selectedUnitType
+        );
       const sx = toScreenX(srcDef.x);
       const sy = toScreenY(srcDef.y);
       const ex = toScreenX(validTarget ? validTarget.x : this.pointerMapX);
@@ -5823,13 +6024,32 @@ export class WorldWarEngine {
       ctx.lineWidth = validTarget ? 3.5 : 2.5;
       ctx.setLineDash([8, 5]);
       ctx.beginPath();
-      ctx.moveTo(sx, sy);
-      ctx.lineTo(ex, ey);
+      let tipX = ex;
+      let tipY = ey;
+      let angle = Math.atan2(ey - sy, ex - sx);
+      if (isSeaDrag && hovId) {
+        const seaRt = getSeaRoute(this.dragFromId, hovId);
+        const pts = seaRt.points;
+        ctx.moveTo(toScreenX(pts[0][0]), toScreenY(pts[0][1]));
+        for (let i = 1; i < pts.length; i++) {
+          ctx.lineTo(toScreenX(pts[i][0]), toScreenY(pts[i][1]));
+        }
+        if (pts.length >= 2) {
+          tipX = toScreenX(pts[pts.length - 1][0]);
+          tipY = toScreenY(pts[pts.length - 1][1]);
+          angle = Math.atan2(
+            tipY - toScreenY(pts[pts.length - 2][1]),
+            tipX - toScreenX(pts[pts.length - 2][0])
+          );
+        }
+      } else {
+        ctx.moveTo(sx, sy);
+        ctx.lineTo(ex, ey);
+      }
       ctx.stroke();
       ctx.setLineDash([]);
 
-      const angle = Math.atan2(ey - sy, ex - sx);
-      ctx.translate(ex, ey);
+      ctx.translate(tipX, tipY);
       ctx.rotate(angle);
       ctx.fillStyle = validTarget ? arrowColor : '#F8FAFC';
       ctx.beginPath();
@@ -5983,6 +6203,26 @@ export class WorldWarEngine {
         ctx.beginPath();
         ctx.arc(0, 0, radius + 3.5, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * frac);
         ctx.stroke();
+        ctx.restore();
+      } else if (pState.activeProduction) {
+        const prdDef = UNIT_RESEARCH_DEFS[pState.activeProduction.unit];
+        const frac = Math.max(
+          0,
+          Math.min(1, 1 - pState.activeProduction.remaining / Math.max(1, pState.activeProduction.duration))
+        );
+        ctx.save();
+        ctx.strokeStyle = 'rgba(15, 23, 42, 0.65)';
+        ctx.lineWidth = 3.0;
+        ctx.beginPath();
+        ctx.arc(0, 0, radius + 3.5, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.strokeStyle = prdDef.accent;
+        ctx.setLineDash([4, 2]);
+        ctx.lineWidth = 2.6;
+        ctx.beginPath();
+        ctx.arc(0, 0, radius + 3.5, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * frac);
+        ctx.stroke();
+        ctx.setLineDash([]);
         ctx.restore();
       } else if (
         pState.research &&
@@ -6270,15 +6510,18 @@ export class WorldWarEngine {
     // Marching Ball Squads & Researched Sea/Air Units (crisp screen pixels)
     for (const sq of this.squads) {
       const t = sq.progress;
-      const sx = toScreenX(sq.startX + (sq.endX - sq.startX) * t);
-      const sy = toScreenY(sq.startY + (sq.endY - sq.startY) * t);
+      const uType = sq.unitType ?? 'infantry';
+      const uTier = sq.unitTier ?? 0;
+      const seaPt = isNavalUnit(uType)
+        ? sampleSeaRoute(getSeaRoute(sq.fromId, sq.toId), t)
+        : null;
+      const sx = toScreenX(seaPt ? seaPt.x : sq.startX + (sq.endX - sq.startX) * t);
+      const sy = toScreenY(seaPt ? seaPt.y : sq.startY + (sq.endY - sq.startY) * t);
       const ex = toScreenX(sq.endX);
       const ey = toScreenY(sq.endY);
       const dx = ex - toScreenX(sq.startX);
       const dy = ey - toScreenY(sq.startY);
-      const heading = Math.atan2(dy, dx);
-      const uType = sq.unitType ?? 'infantry';
-      const uTier = sq.unitTier ?? 0;
+      const heading = seaPt ? seaPt.heading : Math.atan2(dy, dx);
 
       const sqLabel = this.studyMode
         ? this.studySquadLabels.get(sq.id) ?? ''
@@ -6940,9 +7183,10 @@ export class WorldWarEngine {
         ctx.textBaseline = 'bottom';
         ctx.strokeStyle = '#0F172A';
         ctx.lineWidth = 3;
-        ctx.strokeText(`彗星六五型${TIER_ROMAN[bTier]}`, sx, y - 14);
+        const bLabel = `${getNationUnitFlavor(sh.ownerId, 'bomber').shortName}${TIER_ROMAN[bTier]}`;
+        ctx.strokeText(bLabel, sx, y - 14);
         ctx.fillStyle = '#FECDD3';
-        ctx.fillText(`彗星六五型${TIER_ROMAN[bTier]}`, sx, y - 14);
+        ctx.fillText(bLabel, sx, y - 14);
       } else {
         ctx.strokeStyle = 'rgba(239, 68, 68, 0.78)';
         ctx.lineWidth = 1.6;
@@ -7118,7 +7362,7 @@ export class WorldWarEngine {
 
     const unitLaunchOptions: Record<
       ResearchUnitType,
-      { provinceId: string; provinceName: string; tier: 1 | 2 | 3; inRange: boolean } | null
+      { provinceId: string; provinceName: string; tier: 1 | 2 | 3; inRange: boolean; stock: number; totalStock: number } | null
     > = {
       battleship: null,
       transportShip: null,
@@ -7136,40 +7380,57 @@ export class WorldWarEngine {
     );
 
     for (const uId of RESEARCH_UNIT_IDS) {
-      let bestAny: { provinceId: string; provinceName: string; tier: 1 | 2 | 3; inRange: boolean } | null = null;
-      let bestInRange: { provinceId: string; provinceName: string; tier: 1 | 2 | 3; inRange: boolean } | null = null;
+      let bestAny: { provinceId: string; provinceName: string; tier: 1 | 2 | 3; inRange: boolean; stock: number; totalStock: number } | null = null;
+      let bestInRange: { provinceId: string; provinceName: string; tier: 1 | 2 | 3; inRange: boolean; stock: number; totalStock: number } | null = null;
+      let bestStockedInRange: { provinceId: string; provinceName: string; tier: 1 | 2 | 3; inRange: boolean; stock: number; totalStock: number } | null = null;
+      let totalStock = 0;
+      for (const op of orderedOwned) {
+        totalStock += op.stock?.[uId] ?? 0;
+      }
       for (const op of orderedOwned) {
         const tier = (op.research?.[uId] ?? 0) as ResearchTier;
         if (tier < 1) continue;
+        const stCount = op.stock?.[uId] ?? 0;
         const inRange = targetIdForCheck ? isUnitInRange(uId, op.id, targetIdForCheck) : true;
         const entry = {
           provinceId: op.id,
           provinceName: PROVINCE_MAP[op.id]?.name ?? op.id,
           tier: tier as 1 | 2 | 3,
           inRange,
+          stock: stCount,
+          totalStock,
         };
-        if (!bestAny || tier > bestAny.tier) bestAny = entry;
+        if (!bestAny || (stCount > 0 && bestAny.stock === 0) || (stCount > 0 === (bestAny.stock > 0) && tier > bestAny.tier)) {
+          bestAny = entry;
+        }
         if (inRange && (!bestInRange || tier > bestInRange.tier)) bestInRange = entry;
+        if (inRange && stCount >= 1 && (!bestStockedInRange || tier > bestStockedInRange.tier)) {
+          bestStockedInRange = entry;
+        }
       }
-      unitLaunchOptions[uId] = bestInRange ?? bestAny;
+      unitLaunchOptions[uId] = bestStockedInRange ?? bestInRange ?? bestAny;
     }
 
     const researchedProvinces: HudSnapshot['researchedProvinces'] = [];
     for (const op of orderedOwned) {
       const r = normalizeResearch(op.research);
+      const sk = normalizeStock(op.stock);
       const hasAny =
         r.battleship > 0 ||
         r.transportShip > 0 ||
         r.fighter > 0 ||
         r.transportPlane > 0 ||
         r.bomber > 0 ||
-        Boolean(op.activeResearch);
+        Boolean(op.activeResearch) ||
+        Boolean(op.activeProduction);
       if (hasAny) {
         researchedProvinces.push({
           id: op.id,
           name: PROVINCE_MAP[op.id]?.name ?? op.id,
           research: r,
           activeResearch: op.activeResearch ? { ...op.activeResearch } : null,
+          stock: sk,
+          activeProduction: op.activeProduction ? { ...op.activeProduction } : null,
         });
       }
     }
@@ -7207,6 +7468,8 @@ export class WorldWarEngine {
             ...selProv,
             research: normalizeResearch(selProv.research),
             activeResearch: selProv.activeResearch ? { ...selProv.activeResearch } : null,
+            stock: normalizeStock(selProv.stock),
+            activeProduction: selProv.activeProduction ? { ...selProv.activeProduction } : null,
           }
         : null,
       selectedOwner: selOwner ? { ...selOwner } : null,

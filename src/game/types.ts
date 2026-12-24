@@ -1,6 +1,8 @@
 import type {
+  ActiveProvinceProduction,
   ActiveProvinceResearch,
   ProvinceResearch,
+  ProvinceStock,
   ResearchTier,
   ResearchUnitType,
   UnitType,
@@ -88,6 +90,8 @@ export interface ProvinceState {
   captureFlash: number;
   research?: ProvinceResearch;
   activeResearch?: ActiveProvinceResearch | null;
+  stock?: ProvinceStock;
+  activeProduction?: ActiveProvinceProduction | null;
   supplied?: boolean;
 }
 
@@ -369,12 +373,14 @@ export interface HudSnapshot {
   unsuppliedPlayerProvinces: number;
   unitLaunchOptions: Record<
     ResearchUnitType,
-    { provinceId: string; provinceName: string; tier: 1 | 2 | 3; inRange: boolean } | null
+    { provinceId: string; provinceName: string; tier: 1 | 2 | 3; inRange: boolean; stock: number; totalStock: number } | null
   >;
   researchedProvinces: Array<{
     id: string;
     name: string;
     research: ProvinceResearch;
     activeResearch: ActiveProvinceResearch | null;
+    stock: ProvinceStock;
+    activeProduction: ActiveProvinceProduction | null;
   }>;
 }
