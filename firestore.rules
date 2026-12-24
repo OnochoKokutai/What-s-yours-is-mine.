@@ -20,10 +20,23 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function isPresenceAdmin() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email == 'onochokokutai.official@gmail.com';
+    }
+
     function isValidId(id) {
       return id is string
         && id.size() >= 1
         && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidPresenceId(id) {
+      return id is string
+        && id.size() >= 16
+        && id.size() <= 64
         && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
@@ -67,6 +80,16 @@ service cloud.firestore {
     }
 
     // === Validation Blueprints ===
+    function isValidPresence(data, sessionId) {
+      return data.keys().hasAll(['id', 'active', 'createdAt', 'lastSeen'])
+        && data.keys().hasOnly(['id', 'active', 'createdAt', 'lastSeen'])
+        && data.id == sessionId
+        && isValidPresenceId(data.id)
+        && data.active is bool
+        && data.createdAt is timestamp
+        && data.lastSeen is timestamp;
+    }
+
     function isValidRoom(data, roomId) {
       return data.keys().hasAll([
           'id', 'name', 'scenario', 'difficulty', 'status',
@@ -166,6 +189,30 @@ service cloud.firestore {
 
     function isRoomHost(roomId) {
       return get(/databases/$(database)/documents/rooms/$(roomId)).data.hostUid == request.auth.uid;
+    }
+
+    // === Public Anonymous Site Presence (Zero PII; Count Readable Only by Verified Admin) ===
+    match /presence/{sessionId} {
+      allow get: if false;
+
+      allow list: if isPresenceAdmin()
+        && resource.data.active == true
+        && resource.data.lastSeen is timestamp;
+
+      allow create: if isValidPresenceId(sessionId)
+        && isValidPresence(incoming(), sessionId)
+        && incoming().active == true
+        && incoming().createdAt == request.time
+        && incoming().lastSeen == request.time;
+
+      allow update: if isValidPresenceId(sessionId)
+        && isValidPresence(incoming(), sessionId)
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().lastSeen == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['active', 'lastSeen']);
+
+      allow delete: if false;
     }
 
     // === Fixed 5 Server Rooms ===

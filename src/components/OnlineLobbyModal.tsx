@@ -646,15 +646,30 @@ export function OnlineLobbyModal({
 
           <div className="flex items-center gap-2 shrink-0">
             {user ? (
-              <button
-                type="button"
-                onClick={() => void signOutUser()}
-                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] rounded-lg bg-slate-800/80 hover:bg-slate-700 border border-white/10 text-slate-300 transition-colors"
-                title="ログアウト"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">ログアウト</span>
-              </button>
+              <>
+                {user.email ? (
+                  <div
+                    className="hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-950/60 border border-white/10 text-[11px] text-slate-300 max-w-[230px]"
+                    title={user.email}
+                  >
+                    <span className="truncate">{user.email}</span>
+                    {!user.emailVerified ? (
+                      <span className="shrink-0 text-[9px] px-1 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 text-amber-200">
+                        未確認
+                      </span>
+                    ) : null}
+                  </div>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={() => void signOutUser()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] rounded-lg bg-slate-800/80 hover:bg-slate-700 border border-white/10 text-slate-300 transition-colors"
+                  title="ログアウト"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">ログアウト</span>
+                </button>
+              </>
             ) : null}
             <button
               type="button"

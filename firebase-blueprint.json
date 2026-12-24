@@ -246,7 +246,8 @@
             "peace",
             "annex",
             "callAlly",
-            "pingAlly"
+            "pingAlly",
+            "cede"
           ],
           "description": "Command action type"
         },
@@ -287,6 +288,40 @@
         "ratio",
         "createdAt"
       ]
+    },
+    "SitePresence": {
+      "title": "SitePresence",
+      "description": "Anonymous live tab presence heartbeat for counting current site viewers (zero PII)",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Random client session ID"
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether this tab is currently open and active"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when session started"
+        },
+        "lastSeen": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest heartbeat"
+        }
+      },
+      "required": [
+        "id",
+        "active",
+        "createdAt",
+        "lastSeen"
+      ]
     }
   },
   "firestore": {
@@ -305,6 +340,10 @@
     "/rooms/{roomId}/actions/{actionId}": {
       "schema": { "$ref": "#/entities/RoomAction" },
       "description": "Immutable player commands processed authoritatively by the room host"
+    },
+    "/presence/{sessionId}": {
+      "schema": { "$ref": "#/entities/SitePresence" },
+      "description": "Anonymous live viewer presence heartbeats (no PII)"
     }
   }
 }

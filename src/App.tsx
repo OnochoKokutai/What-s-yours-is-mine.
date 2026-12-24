@@ -65,6 +65,11 @@ import {
   subscribeRoomState,
 } from './game/onlineService';
 import {
+  canViewSitePresence,
+  registerPresenceHeartbeat,
+  subscribeSitePresenceCount,
+} from './game/presenceService';
+import {
   GuestRtcClient,
   HostRtcMesh,
   makeHostPeerId,
@@ -125,6 +130,7 @@ export default function App() {
   const [respawnBusy, setRespawnBusy] = useState(false);
   const [showOnlinePlayers, setShowOnlinePlayers] = useState(false);
   const onlinePlayersMenuRef = useRef<HTMLDivElement | null>(null);
+  const [siteViewerCount, setSiteViewerCount] = useState<number>(1);
 
   const handleSave = (slot?: number) => {
     if (typeof slot !== 'number' && hud && hud.activeSaveSlot === null) {
@@ -191,6 +197,22 @@ export default function App() {
   useEffect(() => {
     onlineRoomRef.current = onlineRoom;
   }, [onlineRoom]);
+
+  useEffect(() => {
+    return registerPresenceHeartbeat();
+  }, []);
+
+  const isPresenceViewer = authReady && canViewSitePresence(authUser);
+
+  useEffect(() => {
+    if (!isPresenceViewer) {
+      setSiteViewerCount(1);
+      return;
+    }
+    return subscribeSitePresenceCount((count) => {
+      setSiteViewerCount(count);
+    });
+  }, [isPresenceViewer]);
 
   useEffect(() => {
     if (!showOnlinePlayers) return;
@@ -851,6 +873,17 @@ export default function App() {
               >
                 <FastForward className="w-3.5 h-3.5" />
               </button>
+            </div>
+          ) : null}
+
+          {isPresenceViewer ? (
+            <div
+              title={`現在このサイトを${siteViewerCount}人が開いています（管理者のみ表示）`}
+              className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-emerald-500/12 border border-emerald-400/30 text-[11px] font-medium text-emerald-200 whitespace-nowrap shrink-0"
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+              <span className="font-mono tabular-nums">{siteViewerCount}</span>
+              <span className="hidden sm:inline text-emerald-300/90">人が閲覧中</span>
             </div>
           ) : null}
 
