@@ -57,6 +57,7 @@ import {
   createEmptyResearch,
   createEmptyStock,
   getUnitCounterLabel,
+  isNavalUnit,
   getUnitDisplayName,
   getUnitStats,
   type ResearchTier,
@@ -1348,6 +1349,15 @@ export function CommandPanel({ hud, activeTab, onChangeTab, engineRef }: Command
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-[10px] text-slate-400 truncate">
                             射程：{def.rangeLabel}
+                            {isNavalUnit(uId) ? (
+                              <span
+                                className={`ml-1 ${
+                                  hud.selectedProvinceIsCoastal ? 'text-sky-300' : 'text-rose-300'
+                                }`}
+                              >
+                                {hud.selectedProvinceIsCoastal ? '・沿岸OK' : '・沿岸限定'}
+                              </span>
+                            ) : null}
                           </span>
                           <span className="text-[10px] font-mono text-amber-200 shrink-0">
                             保有 {provStock[uId]}
@@ -1372,18 +1382,25 @@ export function CommandPanel({ hud, activeTab, onChangeTab, engineRef }: Command
                           {curTier >= 1 ? (
                             (() => {
                               const pSpec = PRODUCTION_SPECS[uId][curTier as 1 | 2 | 3];
+                              const navalBlocked = isNavalUnit(uId) && !hud.selectedProvinceIsCoastal;
                               const canBuild =
-                                !activeProd && gold >= pSpec.goldCost && food >= pSpec.foodCost;
+                                !navalBlocked && !activeProd && gold >= pSpec.goldCost && food >= pSpec.foodCost;
                               const cnt = getUnitCounterLabel(uId);
                               return (
                                 <button
                                   type="button"
                                   disabled={!canBuild}
                                   onClick={() => engineRef.current?.startProvinceProduction(uId, prov.id)}
-                                  title={`${uFlavor.name} ${TIER_ROMAN[curTier]} を1${cnt}生産（資金${pSpec.goldCost}・食料${pSpec.foodCost}・${pSpec.durationSec}秒）`}
+                                  title={
+                                    navalBlocked
+                                      ? `${uFlavor.name}は海に接した沿岸の領地でのみ生産できます`
+                                      : `${uFlavor.name} ${TIER_ROMAN[curTier]} を1${cnt}生産（資金${pSpec.goldCost}・食料${pSpec.foodCost}・${pSpec.durationSec}秒）`
+                                  }
                                   className="px-2 py-1.5 rounded-md bg-amber-400 hover:bg-amber-300 disabled:opacity-40 text-slate-950 text-[10px] font-semibold whitespace-nowrap transition-colors shrink-0"
                                 >
-                                  1{cnt}生産 金{pSpec.goldCost}·食{pSpec.foodCost}
+                                  {navalBlocked
+                                    ? '沿岸領地のみ'
+                                    : `1${cnt}生産 金${pSpec.goldCost}·食${pSpec.foodCost}`}
                                 </button>
                               );
                             })()
@@ -1410,7 +1427,12 @@ export function CommandPanel({ hud, activeTab, onChangeTab, engineRef }: Command
                             : 'bg-slate-950/50 border-white/5 hover:border-white/20 text-slate-300'
                         }`}
                       >
-                        <span className="font-medium truncate">{rp.name}</span>
+                        <span className="font-medium truncate">
+                          {rp.name}
+                          {!rp.isCoastal ? (
+                            <span className="ml-1 text-[9px] text-slate-500">内陸</span>
+                          ) : null}
+                        </span>
                         <span className="font-mono text-amber-300 shrink-0 text-[9px] text-right">
                           {RESEARCH_UNIT_IDS.filter((id) => rp.research[id] > 0)
                             .map((id) => `${getNationUnitFlavor(pId, id).shortName}${TIER_ROMAN[rp.research[id]]}×${rp.stock[id]}`)

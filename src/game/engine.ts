@@ -95,6 +95,7 @@ import type {
   MarchingSquad,
   NationState,
   NewsEntry,
+  PowerTier,
   ProvinceState,
   RelationState,
   SaveSummary,
@@ -103,7 +104,7 @@ import type {
   TimelapseFrame,
 } from './types';
 import { getNationFocusName, getNationUnitFlavor } from './nationFlavor';
-import { getSeaRoute, sampleSeaRoute } from './seaRouter';
+import { getSeaRoute, isCoastalProvince, sampleSeaRoute } from './seaRouter';
 import {
   BOMBER_SORTIE_SPECS,
   PRODUCTION_SPECS,
@@ -382,6 +383,7 @@ export class WorldWarEngine {
   private incomingNukeAlert: string | null = null;
   private activeEvent: ActiveWorldEvent | null = null;
   private nextEventTimer = 34;
+  private globalWarIdleTimer = 0;
   private alliedPing: AlliedPing | null = null;
   private speechBubbles: SpeechBubble[] = [];
   private timelapseFrames: TimelapseFrame[] = [];
@@ -835,6 +837,7 @@ export class WorldWarEngine {
     this.incomingNukeAlert = null;
     this.activeEvent = null;
     this.nextEventTimer = 32 + Math.random() * 16;
+    this.globalWarIdleTimer = 0;
     this.alliedPing = null;
     this.speechBubbles = [];
     this.timelapseFrames = [];
@@ -1192,6 +1195,7 @@ export class WorldWarEngine {
     this.activeEvent = payload.activeEvent ?? null;
     this.alliedPing = payload.alliedPing ?? null;
     this.nextEventTimer = 28 + Math.random() * 14;
+    this.globalWarIdleTimer = 0;
     this.speechBubbles = [];
     this.timelapseFrames = Array.isArray(payload.timelapse) ? payload.timelapse.slice(-MAX_TIMELAPSE_FRAMES) : [];
     this.victoryReason = null;
@@ -3181,7 +3185,8 @@ export class WorldWarEngine {
     } else if (requestedUnit && requestedUnit !== 'infantry') {
       const tier = (src.research?.[requestedUnit] ?? 0) as ResearchTier;
       const stocked = src.stock?.[requestedUnit] ?? 0;
-      if (tier < 1 || (isPlayer && stocked < 1) || !isUnitInRange(requestedUnit, fromId, toId)) {
+      const enforceStock = isPlayer || (!isRemote && !this.onlineHumanNations.has(ownerId));
+      if (tier < 1 || (enforceStock && stocked < 1) || !isUnitInRange(requestedUnit, fromId, toId)) {
         return false;
       }
       unitType = requestedUnit;
@@ -3216,7 +3221,7 @@ export class WorldWarEngine {
     if (count < 1) return false;
     src.troops -= count;
     // Consume 1 produced vessel/aircraft when dispatching a researched unit
-    if (unitType !== 'infantry' && isPlayer) {
+    if (unitType !== 'infantry' && (isPlayer || (!isRemote && !this.onlineHumanNations.has(ownerId)))) {
       if (!src.stock) src.stock = createEmptyStock();
       src.stock[unitType] = Math.max(0, (src.stock[unitType] ?? 0) - 1);
     }
@@ -3347,6 +3352,7 @@ export class WorldWarEngine {
     if (!p || !n || p.ownerId !== actorId) return false;
     const tier = (p.research?.[unit] ?? 0) as ResearchTier;
     if (tier < 1) return false;
+    if (isNavalUnit(unit) && !isCoastalProvince(provinceId)) return false;
     if (p.activeProduction) return false;
     const spec = PRODUCTION_SPECS[unit][tier as 1 | 2 | 3];
     if (n.gold < spec.goldCost || n.food < spec.foodCost) return false;
@@ -3391,6 +3397,14 @@ export class WorldWarEngine {
     if (!p || p.ownerId !== this.playerNationId) return false;
     if ((p.research?.[unit] ?? 0) < 1) {
       this.pushNews(`先に研究を完了させると生産できます`, 'info');
+      this.emitHud(true);
+      return false;
+    }
+    if (isNavalUnit(unit) && !isCoastalProvince(pid)) {
+      this.pushNews(
+        `${PROVINCE_MAP[pid]?.name ?? pid}は海に接していないため、戦艦・輸送船は沿岸の領地でのみ生産できます`,
+        'info'
+      );
       this.emitHud(true);
       return false;
     }
@@ -4718,6 +4732,7 @@ export class WorldWarEngine {
       if (!n) continue;
       const trait = getNationTrait(p.ownerId);
       const polMods = nationPolModsMap[p.ownerId] ?? this.getNationPoliticsMods(p.ownerId);
+      const tierMods = this.getPowerTierMods(p.ownerId, stepProvCounts[p.ownerId] ?? 1);
       const moraleMult = 0.72 + (p.morale / 100) * 0.45;
       const isSupplied = p.supplied !== false;
       const aiBonus =
@@ -4735,6 +4750,7 @@ export class WorldWarEngine {
         moraleMult *
         aiBonus *
         capBonus *
+        tierMods.goldFood *
         (trait.goldMult ?? 1) *
         polMods.goldMult *
         evGold *
@@ -4743,6 +4759,7 @@ export class WorldWarEngine {
         (1.6 + p.agriLv * 2.0) *
         moraleMult *
         aiBonus *
+        tierMods.goldFood *
         (trait.foodMult ?? 1) *
         polMods.foodMult *
         evFood *
@@ -4761,6 +4778,7 @@ export class WorldWarEngine {
               moraleMult *
               aiBonus *
               capBonus *
+              tierMods.regen *
               (trait.regenMult ?? 1) *
               polMods.regenMult *
               getAreaRegenMult(area) *
@@ -4776,7 +4794,7 @@ export class WorldWarEngine {
 
       // Tick per-province unit research timer (host authoritative in online mode)
       if ((!this.onlineMode || this.onlineIsHost) && p.activeResearch) {
-        p.activeResearch.remaining -= dt * polMods.researchSpeedMult;
+        p.activeResearch.remaining -= dt * polMods.researchSpeedMult * tierMods.industrySpeed;
         if (p.activeResearch.remaining <= 0) {
           const done = p.activeResearch;
           p.activeResearch = null;
@@ -4803,7 +4821,8 @@ export class WorldWarEngine {
 
       // Tick active per-province 1-by-1 unit production
       if (p.activeProduction) {
-        p.activeProduction.remaining -= dt * Math.min(1.5, Math.max(0.9, polMods.researchSpeedMult));
+        p.activeProduction.remaining -=
+          dt * Math.min(1.5, Math.max(0.9, polMods.researchSpeedMult)) * tierMods.industrySpeed;
         if (p.activeProduction.remaining <= 0) {
           const done = p.activeProduction;
           p.activeProduction = null;
@@ -4873,6 +4892,20 @@ export class WorldWarEngine {
               : 3.8 + Math.random() * 3.2;
           this.runAiTurn(n);
         }
+      }
+
+      // Global anti-stalemate watchdog: keep at least a couple of fronts active when nations cap out
+      const activeAiOffensives = this.squads.filter(
+        (s) => !s.isReinforce && s.ownerId !== this.playerNationId && !(this.onlineMode && this.onlineHumanNations.has(s.ownerId))
+      ).length;
+      if (activeAiOffensives < 2) {
+        this.globalWarIdleTimer += dt;
+        if (this.globalWarIdleTimer >= 3.5) {
+          this.globalWarIdleTimer = 0;
+          this.sparkGlobalConflict();
+        }
+      } else {
+        this.globalWarIdleTimer = 0;
       }
     }
   }
@@ -5325,8 +5358,12 @@ export class WorldWarEngine {
     const isNormal = this.difficulty === 'normal';
     const maxUpgradeLv = isHard ? 5 : 4;
 
-    // Domestic & factory upgrades
-    const upgradeThreshold = isHard ? 85 : 120;
+    // Special air & naval unit research, production, and combat deployment (Hard & Normal)
+    const savingForSpecialUnits =
+      (isHard || isNormal) && this.runAiSpecialUnits(n, owned, isHard);
+
+    // Domestic & factory upgrades (hold back reserve on Hard when saving for aircraft/ships)
+    const upgradeThreshold = savingForSpecialUnits ? (isHard ? 320 : 420) : isHard ? 85 : 120;
     if (n.gold > upgradeThreshold) {
       if (def.personality === 'merchant' && targetProv.economyLv < maxUpgradeLv && n.gold >= COSTS.economy(targetProv.economyLv)) {
         n.gold -= COSTS.economy(targetProv.economyLv);
@@ -5350,7 +5387,7 @@ export class WorldWarEngine {
     }
 
     // Military technology research (Normal & Hard)
-    if ((isHard || isNormal) && n.gold > (isHard ? 140 : 220)) {
+    if ((isHard || isNormal) && !savingForSpecialUnits && n.gold > (isHard ? 160 : 240)) {
       const r = Math.random();
       if (r < 0.4 && n.tech.attackLv < (isHard ? 5 : 4)) {
         const c = COSTS.techAttack(n.tech.attackLv);
@@ -5373,9 +5410,9 @@ export class WorldWarEngine {
       }
     }
 
-    // Recruitment (full +12 on Normal/Hard, faster on Hard) — includes trait & landmass cap
+    // Recruitment (full +12 on Normal/Hard, faster on Hard) — pause non-urgent recruiting when saving for aircraft/ships
     const recruitGold = isHard ? COSTS.recruit + 10 : 85;
-    if (n.gold >= recruitGold && n.food >= COSTS.recruitFood + 5) {
+    if (n.gold >= recruitGold && n.food >= COSTS.recruitFood + 5 && !(savingForSpecialUnits && targetProv.troops >= 16)) {
       const cap = this.getProvinceCap(targetProv);
       if (targetProv.troops < cap - 6) {
         n.gold -= COSTS.recruit;
@@ -5419,11 +5456,15 @@ export class WorldWarEngine {
     }
 
     const atkTrait = getNationTrait(n.id);
-    const atkMult = (1 + (n.tech.attackLv - 1) * 0.13) * (atkTrait.attackMult ?? 1);
+    const atkPolMods = this.getNationPoliticsMods(n.id);
+    const atkMult = (1 + (n.tech.attackLv - 1) * 0.13) * (atkTrait.attackMult ?? 1) * atkPolMods.attackMult;
     const isSingleProvince = owned.length === 1;
 
     for (const p of owned) {
       const pDef = PROVINCE_MAP[p.id];
+      const cap = this.getProvinceCap(p);
+      const fillRatio = p.troops / Math.max(1, cap);
+      const isFull = fillRatio >= 0.85;
       const candidates = pDef.neighbors
         .map((id) => this.provinces[id])
         .filter((nb) => {
@@ -5432,14 +5473,48 @@ export class WorldWarEngine {
           return rel.status !== 'nap' && rel.status !== 'alliance';
         });
 
-      if (candidates.length === 0) continue;
+      // Push excess interior troops toward adjacent frontline provinces instead of sitting at cap
+      if (candidates.length === 0) {
+        if (fillRatio >= 0.82 && p.troops >= 16) {
+          const ownNeighbors = pDef.neighbors
+            .map((id) => this.provinces[id])
+            .filter((nb) => nb.ownerId === n.id);
+          const frontline = ownNeighbors.filter((nb) =>
+            PROVINCE_MAP[nb.id].neighbors.some((nid) => {
+              const other = this.provinces[nid];
+              if (!other || other.ownerId === n.id) return false;
+              const rel = this.getRelation(n.id, other.ownerId);
+              return rel.status !== 'nap' && rel.status !== 'alliance';
+            })
+          );
+          if (frontline.length > 0) {
+            frontline.sort(
+              (a, b) => a.troops / Math.max(1, this.getProvinceCap(a)) - b.troops / Math.max(1, this.getProvinceCap(b))
+            );
+            const targetFront = frontline[0];
+            if (targetFront.troops < this.getProvinceCap(targetFront) * 1.15) {
+              this.trySendSquad(p.id, targetFront.id, 0.45);
+              break;
+            }
+          }
+        }
+        continue;
+      }
 
       // Single-province nations with many hostile/neutral borders keep a stronger home garrison
       const crowdedBorder = isSingleProvince && candidates.length >= 5;
-      const threshold = baseThreshold + (crowdedBorder ? 12 : isSingleProvince && candidates.length >= 3 ? 6 : 0);
+      const threshold = isFull
+        ? Math.max(10, Math.floor(cap * 0.5))
+        : baseThreshold + (crowdedBorder ? 12 : isSingleProvince && candidates.length >= 3 ? 6 : 0);
       if (p.troops < threshold) continue;
 
-      const sendRatio = isSingleProvince
+      const sendRatio = isFull
+        ? isSingleProvince
+          ? 0.56
+          : def.personality === 'aggressive'
+          ? 0.72
+          : 0.66
+        : isSingleProvince
         ? crowdedBorder
           ? 0.36
           : 0.44
@@ -5450,28 +5525,459 @@ export class WorldWarEngine {
       if (sendCount < 2) continue;
 
       candidates.sort((a, b) => {
-        const relA = this.getRelation(n.id, a.ownerId).status === 'war' ? 0.72 : 1;
-        const relB = this.getRelation(n.id, b.ownerId).status === 'war' ? 0.72 : 1;
+        const relA = this.getRelation(n.id, a.ownerId).status === 'war' ? 0.62 : 1;
+        const relB = this.getRelation(n.id, b.ownerId).status === 'war' ? 0.62 : 1;
         const effA = a.troops * this.getProvinceDefMult(a) * relA;
         const effB = b.troops * this.getProvinceDefMult(b) * relB;
         return effA - effB;
       });
       const pick = candidates[0];
-      const advantage = isHard
+      const alreadyAtWar = this.getRelation(n.id, pick.ownerId).status === 'war';
+      const advantage = isFull
+        ? alreadyAtWar
+          ? 0.56
+          : 0.68
+        : isHard
         ? def.personality === 'aggressive'
-          ? 0.98
-          : 1.08
+          ? 0.94
+          : 1.05
         : def.personality === 'aggressive'
-        ? 1.05
-        : 1.18;
+        ? 1.02
+        : 1.14;
 
       const pickDefPower = pick.troops * this.getProvinceDefMult(pick);
       const myAttackPower = sendCount * atkMult;
-      if (myAttackPower > pickDefPower * advantage) {
+      const breakStalemate = fillRatio >= 0.9 && Math.random() < (isHard ? 0.48 : 0.32);
+      if (myAttackPower > pickDefPower * advantage || breakStalemate) {
         this.trySendSquad(p.id, pick.id, sendRatio);
         break;
       }
     }
+  }
+
+  private sparkGlobalConflict(): void {
+    interface PairCandidate {
+      src: ProvinceState;
+      dst: ProvinceState;
+      atWar: boolean;
+      vsPlayer: boolean;
+      fillRatio: number;
+      score: number;
+    }
+
+    const candidates: PairCandidate[] = [];
+    for (const src of Object.values(this.provinces)) {
+      const ownerId = src.ownerId;
+      if (
+        ownerId === this.playerNationId ||
+        (this.onlineMode && this.onlineHumanNations.has(ownerId))
+      ) {
+        continue;
+      }
+      const n = this.nations[ownerId];
+      if (!n || n.eliminated) continue;
+      const cap = this.getProvinceCap(src);
+      const minTroops = Math.max(8, Math.floor(cap * 0.42));
+      if (src.troops < minTroops) continue;
+
+      const fillRatio = src.troops / Math.max(1, cap);
+      const srcDef = PROVINCE_MAP[src.id];
+      if (!srcDef) continue;
+
+      for (const nbId of srcDef.neighbors) {
+        const dst = this.provinces[nbId];
+        if (!dst || dst.ownerId === ownerId) continue;
+        const rel = this.getRelation(ownerId, dst.ownerId);
+        if (rel.status === 'nap' || rel.status === 'alliance') continue;
+        const vsPlayer =
+          dst.ownerId === this.playerNationId ||
+          (this.onlineMode && this.onlineHumanNations.has(dst.ownerId));
+        const atWar = rel.status === 'war';
+        const dstDef = this.getProvinceDefMult(dst);
+        // Prefer AI-vs-AI skirmishes, active wars, full garrisons, and softer targets
+        const score =
+          (atWar ? 2.5 : 0) +
+          (vsPlayer ? -4.0 : 1.0) +
+          fillRatio * 2.2 -
+          Math.min(1.8, (dst.troops * dstDef) / Math.max(12, src.troops * 1.4));
+        candidates.push({ src, dst, atWar, vsPlayer, fillRatio, score });
+      }
+    }
+
+    if (candidates.length === 0) return;
+
+    const aiVsAi = candidates.filter((c) => !c.vsPlayer);
+    const pool = aiVsAi.length > 0 ? aiVsAi : candidates;
+    const warPool = pool.filter((c) => c.atWar);
+    const chosenPool = warPool.length > 0 ? warPool : pool;
+
+    chosenPool.sort((a, b) => b.score - a.score);
+    const top = chosenPool.slice(0, Math.min(6, chosenPool.length));
+    const pick = top[Math.floor(Math.random() * top.length)];
+    const ratio = Math.min(0.68, Math.max(0.52, pick.fillRatio * 0.68));
+    const wasAtWar = pick.atWar;
+    const preferredUnit: UnitType | undefined =
+      this.difficulty === 'hard'
+        ? (pick.src.research?.fighter ?? 0) >= 1 && (pick.src.stock?.fighter ?? 0) >= 1 && isUnitInRange('fighter', pick.src.id, pick.dst.id)
+          ? 'fighter'
+          : (pick.src.research?.battleship ?? 0) >= 1 && (pick.src.stock?.battleship ?? 0) >= 1 && isUnitInRange('battleship', pick.src.id, pick.dst.id)
+          ? 'battleship'
+          : undefined
+        : undefined;
+    const launched = this.trySendSquad(pick.src.id, pick.dst.id, ratio, false, preferredUnit);
+    if (launched && !wasAtWar) {
+      this.spawnBubble(pick.src.id, pickLine(BUBBLE_LINES.warDeclare), { icon: 'anger', tone: 'war' });
+      this.spawnBubble(pick.dst.id, pickLine(BUBBLE_LINES.warReceive), { icon: 'sweat', tone: 'panic' });
+    }
+  }
+
+  private getEffectivePowerTier(nationId: string, ownedCount: number): PowerTier {
+    const base = getNationTrait(nationId).tier;
+    // Small nations that conquer large empires naturally unlock higher industrial tiers
+    if (ownedCount >= 14) return 'superpower';
+    if (ownedCount >= 8 && (base === 'regional' || base === 'minor')) return 'great';
+    if (ownedCount >= 4 && base === 'minor') return 'regional';
+    return base;
+  }
+
+  private getPowerTierMods(
+    nationId: string,
+    ownedCount: number
+  ): { goldFood: number; regen: number; industrySpeed: number; tier: PowerTier } {
+    const tier = this.getEffectivePowerTier(nationId, ownedCount);
+    const isHuman =
+      nationId === this.playerNationId || (this.onlineMode && this.onlineHumanNations.has(nationId));
+    if (isHuman) {
+      if (tier === 'superpower') return { goldFood: 1.25, regen: 1.18, industrySpeed: 1.35, tier };
+      if (tier === 'great') return { goldFood: 1.1, regen: 1.08, industrySpeed: 1.15, tier };
+      if (tier === 'regional') return { goldFood: 0.94, regen: 0.96, industrySpeed: 0.92, tier };
+      return { goldFood: 0.74, regen: 0.82, industrySpeed: 0.74, tier };
+    }
+    // Stark realistic industrial gap among AI powers
+    if (tier === 'superpower') return { goldFood: 1.55, regen: 1.35, industrySpeed: 1.65, tier };
+    if (tier === 'great') return { goldFood: 1.28, regen: 1.18, industrySpeed: 1.32, tier };
+    if (tier === 'regional') return { goldFood: 0.88, regen: 0.9, industrySpeed: 0.82, tier };
+    return { goldFood: 0.52, regen: 0.68, industrySpeed: 0.52, tier };
+  }
+
+  /**
+   * Drives AI research, 1-by-1 production, bomber sorties, fighter/battleship strikes,
+   * and allied transport reinforcements, strictly gated by national PowerTier so superpowers
+   * dominate skies and seas while minor nations field modest or infantry-only forces.
+   */
+  private runAiSpecialUnits(n: NationState, owned: ProvinceState[], isHard: boolean): boolean {
+    const powerTier = this.getEffectivePowerTier(n.id, owned.length);
+    // Minor nations on Normal stay infantry-only unless they expand into a regional power
+    if (powerTier === 'minor' && !isHard) return false;
+
+    const maxTier: 1 | 2 | 3 =
+      powerTier === 'superpower'
+        ? isHard
+          ? 3
+          : 2
+        : powerTier === 'great'
+        ? isHard
+          ? 3
+          : 2
+        : powerTier === 'regional'
+        ? isHard
+          ? 2
+          : 1
+        : 1;
+
+    const hasAlliance = Object.values(this.nations).some(
+      (other) => other.id !== n.id && !other.eliminated && this.getRelation(n.id, other.id).status === 'alliance'
+    );
+    const hasSeaLink = owned.some((p) => (PROVINCE_MAP[p.id]?.seaLinks?.length ?? 0) > 0);
+    const hasCoastal = owned.some((p) => isCoastalProvince(p.id));
+
+    let wantsUnits: ResearchUnitType[];
+    if (powerTier === 'minor') {
+      // On Hard, small minor nations can only field a single Tier-1 fighter when rich
+      wantsUnits = ['fighter'];
+    } else if (powerTier === 'regional') {
+      wantsUnits = hasCoastal ? ['fighter', 'battleship'] : ['fighter'];
+      if (isHard) wantsUnits.push('bomber');
+      if (hasAlliance && hasCoastal) wantsUnits.push('transportShip');
+    } else {
+      wantsUnits = hasCoastal ? ['fighter', 'bomber', 'battleship'] : ['fighter', 'bomber'];
+      if (hasAlliance && hasCoastal) {
+        wantsUnits.push('transportPlane', 'transportShip');
+      } else if (hasAlliance) {
+        wantsUnits.push('transportPlane');
+      } else if (hasSeaLink && hasCoastal) {
+        wantsUnits.push('transportShip');
+      }
+    }
+
+    // Rank provinces (capital & high-economy hubs first)
+    const hubs = [...owned].sort((a, b) => {
+      const capDiff = (b.isCapital ? 1 : 0) - (a.isCapital ? 1 : 0);
+      if (capDiff !== 0) return capDiff;
+      return b.economyLv - a.economyLv || (PROVINCE_MAP[b.id]?.area ?? 0) - (PROVINCE_MAP[a.id]?.area ?? 0);
+    });
+
+    // 1. RESEARCH (concurrent hubs scale dramatically with PowerTier)
+    const activeResearchCount = owned.filter((p) => Boolean(p.activeResearch)).length;
+    const maxConcurrentResearch =
+      powerTier === 'superpower'
+        ? isHard
+          ? Math.min(4, Math.max(2, Math.ceil(owned.length / 3)))
+          : 2
+        : powerTier === 'great'
+        ? isHard
+          ? 2
+          : 1
+        : 1;
+    let needsGoldSave = false;
+
+    if (activeResearchCount < maxConcurrentResearch) {
+      const researchHub = hubs.find((p) => {
+        if (p.activeResearch) return false;
+        const coastal = isCoastalProvince(p.id);
+        return wantsUnits.some((u) => (!isNavalUnit(u) || coastal) && (p.research?.[u] ?? 0) < maxTier);
+      });
+      if (researchHub) {
+        const coastal = isCoastalProvince(researchHub.id);
+        const resCandidates = wantsUnits
+          .filter((u) => (!isNavalUnit(u) || coastal) && (researchHub.research?.[u] ?? 0) < maxTier)
+          .sort((a, b) => (researchHub.research?.[a] ?? 0) - (researchHub.research?.[b] ?? 0));
+        const pickUnit = resCandidates[0];
+        if (pickUnit) {
+          const curTier = researchHub.research?.[pickUnit] ?? 0;
+          const nextTier = (curTier + 1) as 1 | 2 | 3;
+          const spec = UNIT_RESEARCH_DEFS[pickUnit].tiers[nextTier];
+          const minBuffer =
+            powerTier === 'superpower'
+              ? 0
+              : powerTier === 'great'
+              ? isHard
+                ? 0
+                : 90
+              : powerTier === 'regional'
+              ? isHard
+                ? 110
+                : 200
+              : 180;
+          if (n.gold >= spec.goldCost + minBuffer && n.food >= spec.foodCost) {
+            this.executeStartResearch(n.id, researchHub.id, pickUnit, false);
+          } else if (isHard && (powerTier === 'superpower' || powerTier === 'great') && curTier === 0) {
+            needsGoldSave = true;
+          }
+        }
+      }
+    }
+
+    // 2. PRODUCTION (fleet & airforce depth reflects real industrial power)
+    const desiredStock = (u: ResearchUnitType): number => {
+      if (powerTier === 'superpower') {
+        if (u === 'fighter') return isHard ? 4 : 2;
+        if (u === 'bomber' || u === 'battleship') return isHard ? 3 : 2;
+        return isHard ? 2 : 1;
+      }
+      if (powerTier === 'great') {
+        if (u === 'fighter') return isHard ? 3 : 1;
+        if (u === 'bomber' || u === 'battleship') return isHard ? 2 : 1;
+        return 1;
+      }
+      return 1;
+    };
+
+    for (const p of hubs) {
+      if (p.activeProduction) continue;
+      const coastal = isCoastalProvince(p.id);
+      const buildable = wantsUnits
+        .filter((u) => (!isNavalUnit(u) || coastal) && (p.research?.[u] ?? 0) >= 1 && (p.stock?.[u] ?? 0) < desiredStock(u))
+        .sort((a, b) => {
+          const sa = p.stock?.[a] ?? 0;
+          const sb = p.stock?.[b] ?? 0;
+          if (sa !== sb) return sa - sb;
+          const pa = a === 'fighter' ? 0 : a === 'bomber' ? 1 : a === 'battleship' ? 2 : 3;
+          const pb = b === 'fighter' ? 0 : b === 'bomber' ? 1 : b === 'battleship' ? 2 : 3;
+          return pa - pb;
+        });
+      if (buildable.length === 0) continue;
+      const unit = buildable[0];
+      const tier = (p.research?.[unit] ?? 1) as 1 | 2 | 3;
+      const spec = PRODUCTION_SPECS[unit][tier];
+      const buffer =
+        powerTier === 'superpower'
+          ? 0
+          : powerTier === 'great'
+          ? isHard
+            ? 25
+            : 120
+          : powerTier === 'regional'
+          ? isHard
+            ? 140
+            : 220
+          : 200;
+      const buildChance =
+        powerTier === 'superpower'
+          ? 1
+          : powerTier === 'great'
+          ? isHard
+            ? 0.9
+            : 0.55
+          : powerTier === 'regional'
+          ? 0.45
+          : 0.25;
+      if (n.gold >= spec.goldCost + buffer && n.food >= spec.foodCost) {
+        if (Math.random() < buildChance) {
+          this.executeStartProduction(n.id, p.id, unit, false);
+        }
+      } else if (isHard && (powerTier === 'superpower' || powerTier === 'great') && (p.stock?.[unit] ?? 0) === 0) {
+        needsGoldSave = true;
+      }
+    }
+
+    // 3. BOMBER SORTIES (remote dive-bombing raids against active wars or Hard-mode rivals)
+    const bomberHub = owned.find(
+      (p) => (p.research?.bomber ?? 0) >= 1 && (p.stock?.bomber ?? 0) >= 1
+    );
+    if (bomberHub) {
+      const bTier = (bomberHub.research?.bomber ?? 1) as 1 | 2 | 3;
+      const bSpec = BOMBER_SORTIE_SPECS[bTier];
+      if (n.gold >= bSpec.sortieGold) {
+        const warTargets: ProvinceState[] = [];
+        const rivalTargets: ProvinceState[] = [];
+        for (const tp of Object.values(this.provinces)) {
+          if (tp.ownerId === n.id) continue;
+          const rel = this.getRelation(n.id, tp.ownerId);
+          if (rel.status === 'alliance' || rel.status === 'nap') continue;
+          if (rel.status === 'war') {
+            warTargets.push(tp);
+          } else if (isHard && tp.ownerId !== this.playerNationId && n.gold >= bSpec.sortieGold + 180) {
+            rivalTargets.push(tp);
+          }
+        }
+        let target: ProvinceState | null = null;
+        if (warTargets.length > 0) {
+          warTargets.sort((a, b) => b.troops * this.getProvinceDefMult(b) - a.troops * this.getProvinceDefMult(a));
+          target = warTargets[Math.floor(Math.random() * Math.min(3, warTargets.length))];
+        } else if (rivalTargets.length > 0 && Math.random() < 0.22) {
+          rivalTargets.sort((a, b) => b.troops - a.troops);
+          target = rivalTargets[Math.floor(Math.random() * Math.min(5, rivalTargets.length))];
+        }
+        if (target && (isHard || Math.random() < 0.45)) {
+          const originDef = PROVINCE_MAP[bomberHub.id];
+          const targetDef = PROVINCE_MAP[target.id];
+          if (originDef && targetDef) {
+            n.gold -= bSpec.sortieGold;
+            if (!bomberHub.stock) bomberHub.stock = createEmptyStock();
+            bomberHub.stock.bomber = Math.max(0, bomberHub.stock.bomber - 1);
+            const rel = this.getRelation(n.id, target.ownerId);
+            if (rel.status !== 'war') {
+              rel.status = 'war';
+              rel.opinion = Math.max(-100, rel.opinion - 35);
+              rel.warTime = 0;
+              if (target.ownerId === this.playerNationId) {
+                this.markMapDirty();
+                this.sound.playWarHorn();
+                const bFlavor = getNationUnitFlavor(n.id, 'bomber');
+                this.pushNews(
+                  `${this.getNationName(n.id)}の${bFlavor.name} ${TIER_ROMAN[bTier]} が${targetDef.name}へ爆撃発進！`,
+                  'war'
+                );
+              }
+            }
+            const dist = Math.hypot(targetDef.x - originDef.x, targetDef.y - originDef.y);
+            const duration = Math.max(2.2, Math.min(8.5, (dist / 85) * bSpec.durationMult));
+            const bomberShell: ArtilleryShell = {
+              id: this.nextId++,
+              ownerId: n.id,
+              startX: originDef.x,
+              startY: originDef.y,
+              endX: targetDef.x,
+              endY: targetDef.y,
+              targetProvinceId: target.id,
+              progress: 0,
+              duration,
+              damage: bSpec.damage + n.tech.attackLv * 2,
+              kind: 'bomber',
+              tier: bTier,
+            };
+            this.shells.push(bomberShell);
+            this.emitRealtimeShell(bomberShell);
+          }
+        }
+      } else if (isHard) {
+        needsGoldSave = true;
+      }
+    }
+
+    // 4. FIGHTER & BATTLESHIP STRIKES (long-range/overseas air & naval assaults)
+    const squadCap = isHard ? 72 : 54;
+    if (this.squads.length <= squadCap) {
+      const combatUnits: Array<'fighter' | 'battleship'> = ['fighter', 'battleship'];
+      let launchedStrike = false;
+      for (const u of combatUnits) {
+        if (launchedStrike) break;
+        const src = owned.find(
+          (p) => (p.research?.[u] ?? 0) >= 1 && (p.stock?.[u] ?? 0) >= 1 && p.troops >= (u === 'fighter' ? 12 : 14)
+        );
+        if (!src) continue;
+
+        const warTargets: ProvinceState[] = [];
+        const otherTargets: ProvinceState[] = [];
+        for (const tp of Object.values(this.provinces)) {
+          if (tp.ownerId === n.id) continue;
+          const rel = this.getRelation(n.id, tp.ownerId);
+          if (rel.status === 'alliance' || rel.status === 'nap') continue;
+          if (!isUnitInRange(u, src.id, tp.id)) continue;
+          if (rel.status === 'war') {
+            warTargets.push(tp);
+          } else if (isHard || tp.ownerId !== this.playerNationId) {
+            otherTargets.push(tp);
+          }
+        }
+
+        const pool = warTargets.length > 0 ? warTargets : otherTargets;
+        if (pool.length === 0) continue;
+        // Prefer reachable weak/frontline targets (prefer AI-vs-AI when not yet at war)
+        pool.sort((a, b) => {
+          const scoreA =
+            a.troops * this.getProvinceDefMult(a) *
+            (warTargets.length === 0 && a.ownerId === this.playerNationId ? 1.8 : 1);
+          const scoreB =
+            b.troops * this.getProvinceDefMult(b) *
+            (warTargets.length === 0 && b.ownerId === this.playerNationId ? 1.8 : 1);
+          return scoreA - scoreB;
+        });
+        const target = pool[Math.floor(Math.random() * Math.min(3, pool.length))];
+        const shouldStrike = warTargets.length > 0 || (isHard ? Math.random() < 0.45 : Math.random() < 0.25);
+        if (shouldStrike) {
+          launchedStrike = this.trySendSquad(src.id, target.id, 0.58, false, u);
+        }
+      }
+
+      // 5. ALLIED TRANSPORT REINFORCEMENTS (airlift / sealift to allies at war)
+      if (!launchedStrike && hasAlliance) {
+        const transports: Array<'transportPlane' | 'transportShip'> = ['transportPlane', 'transportShip'];
+        for (const u of transports) {
+          const src = owned.find(
+            (p) => (p.research?.[u] ?? 0) >= 1 && (p.stock?.[u] ?? 0) >= 1 && p.troops >= 18
+          );
+          if (!src) continue;
+          const allyProv = Object.values(this.provinces).find((tp) => {
+            if (tp.ownerId === n.id) return false;
+            if (this.getRelation(n.id, tp.ownerId).status !== 'alliance') return false;
+            if (!isUnitInRange(u, src.id, tp.id)) return false;
+            // Send only if ally borders an active war enemy
+            return PROVINCE_MAP[tp.id].neighbors.some((nid) => {
+              const nb = this.provinces[nid];
+              return nb && this.getRelation(tp.ownerId, nb.ownerId).status === 'war';
+            });
+          });
+          if (allyProv && Math.random() < (isHard ? 0.4 : 0.25)) {
+            this.trySendSquad(src.id, allyProv.id, 0.45, false, u);
+            break;
+          }
+        }
+      }
+    }
+
+    return needsGoldSave;
   }
 
   private getProvinceCap(p: ProvinceState): number {
@@ -7279,6 +7785,12 @@ export class WorldWarEngine {
     let hasLowMoraleProvince = false;
     let unsuppliedPlayerProvinces = 0;
 
+    let initialPlayerProvCount = 0;
+    for (const p of Object.values(this.provinces)) {
+      if (p.ownerId === this.playerNationId) initialPlayerProvCount += 1;
+    }
+    const playerTierMods = this.getPowerTierMods(this.playerNationId, Math.max(1, initialPlayerProvCount));
+
     for (const p of Object.values(this.provinces)) {
       if (p.ownerId === this.playerNationId) {
         const moraleMult = 0.72 + (p.morale / 100) * 0.45;
@@ -7288,12 +7800,14 @@ export class WorldWarEngine {
           (1.9 + p.economyLv * 1.7) *
           moraleMult *
           capBonus *
+          playerTierMods.goldFood *
           (playerTrait.goldMult ?? 1) *
           playerPolMods.goldMult *
           evGold;
         foodRate +=
           (1.6 + p.agriLv * 2.0) *
           moraleMult *
+          playerTierMods.goldFood *
           (playerTrait.foodMult ?? 1) *
           playerPolMods.foodMult *
           evFood;
@@ -7302,6 +7816,7 @@ export class WorldWarEngine {
             (0.45 + p.factoryLv * 0.38) *
             moraleMult *
             capBonus *
+            playerTierMods.regen *
             (playerTrait.regenMult ?? 1) *
             playerPolMods.regenMult *
             getAreaRegenMult(area) *
@@ -7427,6 +7942,7 @@ export class WorldWarEngine {
         researchedProvinces.push({
           id: op.id,
           name: PROVINCE_MAP[op.id]?.name ?? op.id,
+          isCoastal: isCoastalProvince(op.id),
           research: r,
           activeResearch: op.activeResearch ? { ...op.activeResearch } : null,
           stock: sk,
@@ -7522,6 +8038,7 @@ export class WorldWarEngine {
       playerActiveFocus: pNation.activeFocus ? { ...pNation.activeFocus } : null,
       playerWarJustifications: (pNation.warJustifications ?? []).map((j) => ({ ...j })),
       selectedProvinceSupplied: selProv ? selProv.supplied !== false : true,
+      selectedProvinceIsCoastal: selProv ? isCoastalProvince(selProv.id) : false,
       unsuppliedPlayerProvinces,
     });
   }

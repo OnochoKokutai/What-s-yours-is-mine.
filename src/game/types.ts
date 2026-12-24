@@ -370,6 +370,7 @@ export interface HudSnapshot {
   playerActiveFocus: ActiveFocusState | null;
   playerWarJustifications: WarJustificationState[];
   selectedProvinceSupplied: boolean;
+  selectedProvinceIsCoastal: boolean;
   unsuppliedPlayerProvinces: number;
   unitLaunchOptions: Record<
     ResearchUnitType,
@@ -378,6 +379,7 @@ export interface HudSnapshot {
   researchedProvinces: Array<{
     id: string;
     name: string;
+    isCoastal: boolean;
     research: ProvinceResearch;
     activeResearch: ActiveProvinceResearch | null;
     stock: ProvinceStock;

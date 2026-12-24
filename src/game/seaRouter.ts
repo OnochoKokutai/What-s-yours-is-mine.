@@ -26,6 +26,7 @@ const DIRS: Array<[number, number, number]> = [
 
 let waterGrid: Uint8Array | null = null;
 let coastPenalty: Uint8Array | null = null;
+let coastalSet: Set<string> | null = null;
 const routeCache = new Map<string, SeaRoute>();
 
 function ensureGrid(): Uint8Array | null {
@@ -365,4 +366,75 @@ export function sampleSeaRoute(
     y: y1 + (y2 - y1) * localT,
     heading: Math.atan2(y2 - y1, x2 - x1),
   };
+}
+
+/**
+ * Returns true if the province physically touches open water on the map
+ * (or has explicit seaLinks). Landlocked provinces return false.
+ */
+export function isCoastalProvince(provinceId: string): boolean {
+  const def = PROVINCE_MAP[provinceId];
+  if (!def) return false;
+  if (def.seaLinks && def.seaLinks.length > 0) return true;
+
+  if (!coastalSet) {
+    const set = new Set<string>();
+    const grid = ensureGrid();
+    if (!grid || typeof document === 'undefined' || typeof Path2D === 'undefined') {
+      // Non-browser fallback: only sea-linked provinces are guaranteed coastal
+      for (const p of PROVINCES) {
+        if (p.seaLinks && p.seaLinks.length > 0) set.add(p.id);
+      }
+      coastalSet = set;
+      return set.has(provinceId);
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = GRID_W;
+    canvas.height = GRID_H;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) {
+      coastalSet = set;
+      return false;
+    }
+
+    const scaleX = GRID_W / MAP_WIDTH;
+    const scaleY = GRID_H / MAP_HEIGHT;
+    const totalCells = GRID_W * GRID_H;
+
+    for (const p of PROVINCES) {
+      if (p.seaLinks && p.seaLinks.length > 0) {
+        set.add(p.id);
+        continue;
+      }
+      if (!p.pathStr) continue;
+
+      ctx.clearRect(0, 0, GRID_W, GRID_H);
+      ctx.save();
+      ctx.scale(scaleX, scaleY);
+      const path = new Path2D(p.pathStr);
+      ctx.strokeStyle = '#FF0000';
+      // Reach ~4px outward from province border across the shoreline into water cells
+      ctx.lineWidth = 8;
+      ctx.lineJoin = 'round';
+      ctx.stroke(path);
+      ctx.restore();
+
+      const data = ctx.getImageData(0, 0, GRID_W, GRID_H).data;
+      let touchesWater = false;
+      for (let i = 0; i < totalCells; i++) {
+        if (grid[i] === 1 && data[i * 4] > 80) {
+          touchesWater = true;
+          break;
+        }
+      }
+      if (touchesWater) {
+        set.add(p.id);
+      }
+    }
+
+    coastalSet = set;
+  }
+
+  return coastalSet.has(provinceId);
 }
